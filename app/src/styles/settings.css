@@ -104,8 +104,9 @@
 .settings-page .book-status { list-style: none; margin: 0 0 var(--space-3); padding: 0; display: grid; gap: 6px; }
 .settings-page .book-status li { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; padding: 6px 10px; border-radius: var(--radius); }
 .settings-page .book-status li.is-asked { outline: 2px solid var(--accent); }
-/* "not hash-verified" must not split at its hyphen when the status line wraps */
-.settings-page .book-status .nowrap { white-space: nowrap; }
+/* "not hash-verified" must not split at its hyphen when the status line or the import report wraps */
+.settings-page .book-status .nowrap,
+.settings-page .books-report .nowrap { white-space: nowrap; }
 .settings-page .books-hint { margin: 0 0 var(--space-3); }
 .settings-page .books-progress { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: var(--space-3); font: 0.85rem var(--font-ui); }
 .settings-page .books-progress progress { flex: 1 1 200px; min-width: 0; }

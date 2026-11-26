@@ -137,7 +137,7 @@ function reportHtml(r: ImportReport): Raw {
     return html`That PDF has ${n(r.pages)} pages; the importer reads at most ${n(r.max)}. Nothing was read from it.`;
   const need = r.unverified ? `${n(r.unverified)} need checking` : "all of them verified";
   const warn = r.by === "pages"
-    ? html`<br><strong class="warn">⚠ Not hash-verified:</strong> this PDF matched <em>${nameOf(r.book)}</em> by page count only, so none of its rows could be checked against the book. The page images are saved beside the rows: compare a table with its page before you trust it.`
+    ? html`<br><strong class="warn nowrap">⚠ Not hash-verified:</strong> this PDF matched <em>${nameOf(r.book)}</em> by page count only, so none of its rows could be checked against the book. The page images are saved beside the rows: compare a table with its page before you trust it.`
     : "";
   return html`<strong><em>${nameOf(r.book)}</em> unlocked:</strong> ${n(r.verified)} of ${n(r.rows)} rows verified; ${need}.${warn}`;
 }

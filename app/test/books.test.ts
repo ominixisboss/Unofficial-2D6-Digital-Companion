@@ -119,6 +119,13 @@ describe("Books: finishing an import on the main thread", () => {
     expect(bookStatus("codex")).toContain("⚠ not hash-verified");          // the plain status text is unchanged
   });
 
+  it("keeps the import report's \"Not hash-verified:\" warning on one line too", async () => {
+    await unlockByPages();
+    // Same hyphen, same break opportunity: the report's warning is nowrap as well (styles/settings.css keys
+    // the rule on both .book-status and .books-report).
+    expect(lastReport()).toContain('<strong class="warn nowrap">⚠ Not hash-verified:</strong> this PDF matched');
+  });
+
   /** A recognised import, then a refused page-count copy of that book: the state both buttons answer. */
   async function unlockThenRefuse(): Promise<Blob> {
     const w = fakeWorker();
