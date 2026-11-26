@@ -65,6 +65,13 @@ export type ImportReport =
        */
       by: "hash" | "pages";
       /**
+       * Text-kind fields this run tried to read, and those whose reading came back with any text at all. A copy
+       * with `tried > 0` and `read === 0` has no text layer where the book's cells sit (a pure scan): its rows
+       * can't be read, whatever its OCR positions yield. Absent on a resumed run, which may not re-read the pages
+       * that would show the text.
+       */
+      text?: { tried: number; read: number };
+      /**
        * available: stored patch entries for this book and edition in the manifest. tried: patches whose key
        * matched a raw reading in this run (a resumed run counts only its own pages). hit: those that verified.
        */
@@ -108,9 +115,12 @@ export const ALIVE_MS = 10_000;
 
 interface Plan { s: SkelSection; fields: Field[]; last: number }
 
+/** Patch counters, plus how many text-kind fields were attempted and how many read anything. */
+interface Stats { tried: number; hit: number; text: { tried: number; read: number } }
+
 /** Reads and verifies one field. Empty fields (no hash) are not read; unlocated ones are unverified. */
 async function readField(
-  sid: string, f: Field, ed: string, key: Uint8Array, page: PageReader, stats: { tried: number; hit: number }, guess = false,
+  sid: string, f: Field, ed: string, key: Uint8Array, page: PageReader, stats: Stats, guess = false,
 ): Promise<CellResult> {
   const expected = expectedHash(f, ed);
   if (expected === "") return { text: "", ok: true };
@@ -120,10 +130,15 @@ async function readField(
     const g = guess ? guessCell(expected, hashOf) : undefined;
     return g === undefined ? { text: "", ok: false } : { text: g, ok: true };
   };
-  if (unlocated(f.loc)) return guessed();
-  const src = cellSource(f.loc!, page);
+  const loc = f.loc!;
+  if (unlocated(loc)) return guessed();
+  const src = cellSource(loc, page);
   if (!src) return guessed();
-  await src.raw();
+  const raw = await src.raw();
+  if (loc.kind === "text") {
+    stats.text.tried++;
+    if (raw.trim()) stats.text.read++;
+  }
   const r = await verifyCell(src.cell, expected, hashOf, f.h[ed]?.patch, hashOf);
   if (r.patch) stats.tried++;
   if (r.patch === "hit") stats.hit++;
@@ -217,7 +232,7 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
   const resumeAt = prog && prog.fp === fp ? prog.page : 0;     // pages up to here: sections stored, images saved
   const pending = plans.filter((p) => p.last === 0 || p.last > resumeAt); // a page-less one is (re)stored every run
   const results = new Map<string, Map<string, CellResult>>(pending.map((p) => [p.s.id, new Map()]));
-  const stats = { tried: 0, hit: 0 };
+  const stats: Stats = { tried: 0, hit: 0, text: { tried: 0, read: 0 } };
   const encode = deps.encodePage ?? webpPage;
 
   check();
@@ -303,5 +318,8 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
     available += Object.keys(s.title?.h[ed]?.patch ?? {}).length;
     for (const b of s.blocks) if (b.type !== "image") available += Object.keys(b.h[ed]?.patch ?? {}).length;
   }
-  return { kind: "done", book: slug, edition: ed, rows, verified, unverified: rows - verified, by, patches: { available, ...stats } };
+  return { kind: "done", book: slug, edition: ed, rows, verified, unverified: rows - verified, by,
+    // A resumed run only reads the pages after its resume point, so it can't say whether the book has text.
+    ...(resumeAt === 0 ? { text: stats.text } : {}),
+    patches: { available, tried: stats.tried, hit: stats.hit } };
 }

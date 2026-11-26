@@ -124,6 +124,24 @@ describe("Books: finishing an import on the main thread", () => {
     // Same hyphen, same break opportunity: the report's warning is nowrap as well (styles/settings.css keys
     // the rule on both .book-status and .books-report).
     expect(lastReport()).toContain('<strong class="warn nowrap">⚠ Not hash-verified:</strong> this PDF matched');
+    expect(lastReport()).toContain("4 need checking");                 // its text was readable, so the check is a real one
+  });
+
+  it("says a page-count copy has no readable text instead of promising its rows can be checked", async () => {
+    const f = fakes();
+    f.doc.textItems = async () => [];                                  // a pure scan: nothing under the text locs
+    const copy = new Blob([new TextEncoder().encode("a scan of the codex ".repeat(3000))]);
+    const r = (await runImport(copy, deps(f))) as ImportReport;
+    expect(r).toMatchObject({ kind: "done", by: "pages", text: { tried: 2, read: 0 } });
+    const w = fakeWorker();
+    const done = startImport(copy, { worker: () => w, paths: PATHS });
+    w.send({ type: "report", report: r });
+    await done;
+    const report = lastReport();
+    expect(report).toContain('<strong class="warn nowrap">⚠ No readable text:</strong> this copy matched');
+    expect(report).toContain("0 of 4 rows verified.");
+    expect(report).not.toContain("need checking");
+    expect(report).toContain("Its page images are saved instead");
   });
 
   /** A recognised import, then a refused page-count copy of that book: the state both buttons answer. */

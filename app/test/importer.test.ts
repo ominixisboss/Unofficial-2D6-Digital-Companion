@@ -49,7 +49,7 @@ describe("runImport", () => {
   it("imports an unrecognised copy by page count, with every row unverified", async () => {
     const f = fakes();
     const r = await runImport(new Blob([bytes("a different copy of the codex ", 3000)]), deps(f));
-    expect(r).toEqual({ kind: "done", book: "codex", edition: "tablet", rows: 4, verified: 0, unverified: 4, by: "pages", patches: { available: 1, tried: 0, hit: 0 } });
+    expect(r).toEqual({ kind: "done", book: "codex", edition: "tablet", rows: 4, verified: 0, unverified: 4, by: "pages", text: { tried: 2, read: 2 }, patches: { available: 1, tried: 0, hit: 0 } });
     const a = (await store.getSections()).find((s) => s.section.id === S1)!;
     // every hashed field, the title included, fails the check: the hashes are keyed to another file's bytes
     expect(a.unverified.sort()).toEqual(["-1:title", "0:0:0", "0:0:1", "0:1:0", "0:1:1", "0:2:0", "0:2:1"]);
@@ -123,7 +123,7 @@ describe("runImport", () => {
     const phases: string[] = [];
     const r = await runImport(FILE, deps(f, undefined, (p) => phases.push(p.phase)));
     // Table 1: rows 0 (confusion) and 2 (patch) verify, row 1 ("Xyzzy") does not. Table 2: its dice cell is unlocated.
-    expect(r).toEqual({ kind: "done", book: "codex", edition: "tablet", rows: 4, verified: 2, unverified: 2, by: "hash", patches: { available: 1, tried: 1, hit: 1 } });
+    expect(r).toEqual({ kind: "done", book: "codex", edition: "tablet", rows: 4, verified: 2, unverified: 2, by: "hash", text: { tried: 2, read: 2 }, patches: { available: 1, tried: 1, hit: 1 } });
     expect(phases).toContain("hash");
     expect(phases).toContain("pages");
     const got = new Map((await store.getSections()).map((s) => [s.section.id, s]));

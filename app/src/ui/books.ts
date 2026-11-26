@@ -135,11 +135,16 @@ function reportHtml(r: ImportReport): Raw {
     return html`That file is too big to read here (${n(Math.round(r.bytes / 1_000_000))} MB; the limit is ${n(Math.round(r.max / 1_000_000))} MB). Nothing was read from it.`;
   if (r.kind === "too-many-pages")
     return html`That PDF has ${n(r.pages)} pages; the importer reads at most ${n(r.max)}. Nothing was read from it.`;
-  const need = r.unverified ? `${n(r.unverified)} need checking` : "all of them verified";
-  const warn = r.by === "pages"
-    ? html`<br><strong class="warn nowrap">⚠ Not hash-verified:</strong> this PDF matched <em>${nameOf(r.book)}</em> by page count only, so none of its rows could be checked against the book. The page images are saved beside the rows: compare a table with its page before you trust it.`
-    : "";
-  return html`<strong><em>${nameOf(r.book)}</em> unlocked:</strong> ${n(r.verified)} of ${n(r.rows)} rows verified; ${need}.${warn}`;
+  // A page-count copy of a book printed as scans: not one of its text-kind fields read anything (whatever text
+  // it holds was OCR'd), so there are no rows to check. Saying "312 need checking" would promise a comparison
+  // the copy's text can't support; the page images are all there is.
+  const noText = r.by === "pages" && r.text !== undefined && r.text.tried > 0 && r.text.read === 0;
+  const need = noText ? "" : r.unverified ? `${n(r.unverified)} need checking` : "all of them verified";
+  const warn = r.by !== "pages" ? ""
+    : noText
+      ? html`<br><strong class="warn nowrap">⚠ No readable text:</strong> this copy matched <em>${nameOf(r.book)}</em> by page count only, and its pages carry no text where the book's cells sit, so no row could be read from it. Its page images are saved instead: compare a table with its page before you trust it.`
+      : html`<br><strong class="warn nowrap">⚠ Not hash-verified:</strong> this PDF matched <em>${nameOf(r.book)}</em> by page count only, so none of its rows could be checked against the book. The page images are saved beside the rows: compare a table with its page before you trust it.`;
+  return html`<strong><em>${nameOf(r.book)}</em> unlocked:</strong> ${n(r.verified)} of ${n(r.rows)} rows verified${need ? `; ${need}` : ""}.${warn}`;
 }
 
 export function errorHtml(m: Extract<FromWorker, { type: "error" }>): Raw {
