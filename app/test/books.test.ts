@@ -1,10 +1,10 @@
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as store from "../src/lock/store";
-import { getContent, initContent, isLocked } from "../src/content";
+import { LockedDuringImport, addUnlocked, forgetBook, getContent, initContent, isLocked, lockGeneration } from "../src/content";
 import { runImport, type ImportReport } from "../src/lock/importer";
-import type { FromWorker, ImportPaths } from "../src/lock/import.worker";
-import { bookStatus, importPackFile, lockBooks, refreshBookState, renderBooks, startImport, type WorkerLike } from "../src/ui/books";
+import type { FromWorker, ImportPaths, ToWorker } from "../src/lock/import.worker";
+import { bookStatus, importPackFile, lockBooks, refreshBookState, renderBooks, replaceRefused, resetRefused, startImport, type WorkerLike } from "../src/ui/books";
 import { bus } from "../src/shell/events";
 import { remapAfterStart } from "../src/library";
 import { FILE, MANIFEST, OLD1, S1, deps, fakes } from "./importfixture";
@@ -36,6 +36,25 @@ function shown(): string {
   return out;
 }
 const lastReport = () => (/<p class="books-report" role="status">(.*?)<\/p>/.exec(shown())?.[1] ?? "").replace(/&#39;/g, "'");
+
+/** The Books card plus a way to press its [data-books] buttons (the fake host has no DOM to click). */
+function card(): { html: () => string; press(act: string): void; close(): void } {
+  const on: Record<string, ((e: unknown) => void)[]> = {};
+  const host = {
+    innerHTML: "",
+    addEventListener(t: string, fn: (e: unknown) => void) { (on[t] ??= []).push(fn); },
+    removeEventListener() {},
+  };
+  const close = renderBooks(host as unknown as HTMLElement);
+  return {
+    html: () => host.innerHTML,
+    press(act) {
+      const el = { dataset: { books: act }, closest: (sel: string) => (sel === "[data-books]" ? el : null) } as unknown as HTMLElement;
+      for (const fn of on.click ?? []) fn({ target: el });
+    },
+    close,
+  };
+}
 
 const g = globalThis as { localStorage?: unknown };
 let ls: Record<string, string>;
@@ -69,6 +88,129 @@ describe("Books: finishing an import on the main thread", () => {
     expect(lastReport()).toContain("2 of 4 rows verified");
     await refreshBookState();
     expect(bookStatus("codex")).toBe("Unlocked · 2 of 4 rows verified");
+  });
+
+  /** A copy of the codex that matched its edition by page count only, imported and so now unlocked here. */
+  async function unlockByPages(): Promise<void> {
+    const copy = new Blob([new TextEncoder().encode("a different copy of the codex ".repeat(3000))]);
+    const r = await runImport(copy, deps(fakes())) as ImportReport;
+    expect(r.kind).toBe("done");
+    const w = fakeWorker();
+    const done = startImport(copy, { worker: () => w, paths: PATHS });
+    w.send({ type: "report", report: r });
+    await done;
+    await refreshBookState();
+  }
+
+  it("hides the Claude row check for a book whose PDF matched by page count only", async () => {
+    await unlockByPages();
+    expect(bookStatus("codex")).toContain("not hash-verified");
+    // The buttons would only ever produce mismatches: the card points at the saved page images instead.
+    expect(shown()).toContain("matched by page count only");
+    expect(shown()).not.toContain("Export rows to check");
+  });
+
+  it("keeps \"not hash-verified\" in its own nowrap span for a book that matched by page count only", async () => {
+    await unlockByPages();
+    // An explicit hyphen is a break opportunity, so at narrow widths the phrase used to split as "not hash-" /
+    // "verified". The status line must wrap it (with its warning sign) in .nowrap, which CSS keeps on one line
+    // (styles/settings.css).
+    expect(shown()).toContain('<span class="nowrap">⚠ not hash-verified</span>');
+    expect(bookStatus("codex")).toContain("⚠ not hash-verified");          // the plain status text is unchanged
+  });
+
+  /** A recognised import, then a refused page-count copy of that book: the state both buttons answer. */
+  async function unlockThenRefuse(): Promise<Blob> {
+    const w = fakeWorker();
+    const first = startImport(FILE, { worker: () => w, paths: PATHS });
+    w.send({ type: "report", report: await workerRun() });
+    await first;
+    await refreshBookState();
+    expect(bookStatus("codex")).toContain("2 of 4 rows verified");
+    const copy = new Blob([new TextEncoder().encode("a different copy of the codex ".repeat(3000))]);
+    const refusal = (await runImport(copy, deps(fakes()))) as ImportReport;
+    expect(refusal).toEqual({ kind: "refused", book: "codex", edition: "tablet" });
+    const w2 = fakeWorker();
+    const second = startImport(copy, { worker: () => w2, paths: PATHS });
+    w2.send({ type: "report", report: refusal });
+    await second;
+    return copy;
+  }
+
+  it("asks before a long import starts, and starts only on Go", async () => {
+    const w = fakeWorker();
+    const done = startImport(FILE, { worker: () => w, paths: PATHS });
+    w.send({ type: "plan", plan: { book: "codex", edition: "tablet", by: "hash", pages: 144, read: 144, seconds: 432, bytes: 17_280_000 } });
+    expect(shown()).toContain("Start reading");
+    expect(shown()).toContain("about 7 minutes");
+    expect(shown()).toContain("about 17 MB");
+    expect(shown()).toContain("matched by fingerprint");
+    expect(w.postMessage).not.toHaveBeenCalledWith({ type: "go" });   // nothing is read until asked
+    w.send({ type: "report", report: await workerRun() });
+    await done;
+    expect(bookStatus("codex")).toContain("2 of 4 rows verified");
+  });
+
+  it("is not a stall while the plan waits, and Go resumes it to the end", async () => {
+    const report = await workerRun();                                   // what the Worker posts when it finishes
+    const posted: string[] = [];
+    const w: WorkerLike & { send(m: FromWorker): void } = {
+      onmessage: null, onerror: null, onmessageerror: null,
+      postMessage: vi.fn((m: ToWorker) => void posted.push(m.type)),
+      terminate: vi.fn(),
+      send(m) { w.onmessage?.({ data: m } as MessageEvent<FromWorker>); },
+    };
+    const done = startImport(FILE, { worker: () => w, paths: PATHS, stallMs: 60 });
+    w.send({ type: "plan", plan: { book: "codex", edition: "tablet", by: "hash", pages: 2, read: 2, seconds: 6, bytes: 240_000 } });
+    const c = card();
+    expect(c.html()).toContain("Start reading");
+
+    // Longer than the watchdog's limit: a user deciding must not be taken for a stalled run.
+    await wait(160);
+    expect(c.html()).toContain("Start reading");
+    expect(c.html()).not.toContain("stopped responding");
+    expect(posted).toEqual(["start"]);                                 // nothing has begun
+
+    c.press("go");
+    expect(posted).toEqual(["start", "go"]);
+    expect(c.html()).not.toContain("Start reading");                   // the plan gives way to the progress line
+    w.send({ type: "report", report });
+    await done;
+    c.close();
+    expect(bookStatus("codex")).toContain("2 of 4 rows verified");
+  });
+
+  it("replaces only the refused book, and only when asked", async () => {
+    const copy = await unlockThenRefuse();
+    expect(shown()).toContain("Replace Codex Full with this copy");
+    expect(bookStatus("codex")).toContain("2 of 4 rows verified");            // nothing changes until asked
+
+    expect(await replaceRefused(() => false)).toBeNull();
+    expect(await store.getBooks()).toHaveLength(1);
+    expect(await store.getSections()).toHaveLength(2);
+
+    expect(await replaceRefused(() => true)).toBe(copy);
+    expect(await store.getBooks()).toEqual([]);                                // this book's record only
+    expect(await store.getSections()).toEqual([]);                             // and its sections
+    expect(bookStatus("codex")).toContain("Locked");
+  });
+
+  it("can just reset the refused book and leave it locked", async () => {
+    await unlockThenRefuse();
+    expect(await resetRefused(() => true)).toBeNull();                          // no copy is read
+    expect(await store.getBooks()).toEqual([]);
+    expect(await store.getSections()).toEqual([]);
+    expect(bookStatus("codex")).toContain("Locked");
+    expect(shown()).not.toContain("Replace Codex Full");                        // the choice is gone with the book
+  });
+
+  it("refuses a write that began before a per-book reset", async () => {
+    await unlockThenRefuse();
+    const stale = lockGeneration();
+    const sections = await store.getSections();
+    await forgetBook("codex");
+    await expect(addUnlocked(sections, { since: stale })).rejects.toBeInstanceOf(LockedDuringImport);
+    expect(await store.getSections()).toEqual([]);                             // the book stays gone
   });
 
   for (const delay of [0, 1, 2, 4, 8]) {

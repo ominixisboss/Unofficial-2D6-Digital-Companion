@@ -21,10 +21,49 @@ import type * as Store from "./store";
 export const PAGE_SCALE = 1.5;
 export const PAGE_QUALITY = 0.8;
 
+/**
+ * What the importer will open at all. Every picked file is parsed now (its page count decides whether the
+ * file can be read at all), so the input is bounded before pdf.js and a full in-memory copy of it see it.
+ */
+export const MAX_PDF_BYTES = 400_000_000;
+export const MAX_PDF_PAGES = 600;
+
+/** Rough cost per page for the estimate offered before a run (a 200-page book took about ten minutes). */
+const EST_SECONDS_PER_PAGE = 3;
+/** Rough size of one saved page image (WebP at PAGE_SCALE). */
+const EST_BYTES_PER_PAGE = 120_000;
+
+/**
+ * What a run is about to do, offered before any page is read so it can be declined first: how the file was
+ * recognised, how big it is, and roughly how long and how much device space it will take. `read` counts the
+ * pages still to read, so a resumed run is cheaper.
+ */
+export interface ImportPlan {
+  book: string; edition: string; by: "hash" | "pages";
+  pages: number;                                                   // pages in the file
+  read: number;                                                    // pages it will read (fewer on a resumed run)
+  seconds: number;                                                 // estimate, for `read`
+  bytes: number;                                                   // estimate of the page images `read` saves
+}
+
 export type ImportReport =
   | { kind: "free" }
-  | { kind: "unknown" }
+  /** Not readable as a PDF, or its page count is not exactly one known edition's (`pages`: if it could be counted). */
+  | { kind: "unknown"; pages?: number }
+  /** The matched edition needs pages this file does not have: nothing was read from it and nothing was stored. */
+  | { kind: "short"; book: string; pages: number; needed: number }
+  /** The book is already unlocked from a recognised edition: this page-count copy would replace verified rows. */
+  | { kind: "refused"; book: string; edition: string }
+  /** Over MAX_PDF_BYTES: the file is neither hashed nor opened. */
+  | { kind: "too-large"; bytes: number; max: number }
+  /** Over MAX_PDF_PAGES: the document is closed before anything is read from it. */
+  | { kind: "too-many-pages"; pages: number; max: number }
   | { kind: "done"; book: string; edition: string; rows: number; verified: number; unverified: number;
+      /**
+       * "hash": the bytes matched the edition's fingerprint, so every row could be checked against it.
+       * "pages": only the page count matched (an unrecognised copy of the edition), so every row is unverified.
+       */
+      by: "hash" | "pages";
       /**
        * available: stored patch entries for this book and edition in the manifest. tried: patches whose key
        * matched a raw reading in this run (a resumed run counts only its own pages). hit: those that verified.
@@ -44,6 +83,8 @@ export interface ImportDeps {
   onAlive?(): void;
   /** Page image encoder; default: WebP via OffscreenCanvas. */
   encodePage?(img: RGBAImage): Promise<Blob>;
+  /** Asked once the file is understood and before the first page is read; throw ImportCancelled to stop. */
+  confirm?(plan: ImportPlan): Promise<void>;
 }
 
 /** The run stopped: cancelled, or the books were locked (forgotten) while it ran. */
@@ -119,6 +160,7 @@ const guessable = (pl: { s: SkelSection }, f: Field): boolean => {
  */
 export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportReport> {
   const { manifest, store, signal } = deps;
+  if (file.size > MAX_PDF_BYTES) return { kind: "too-large", bytes: file.size, max: MAX_PDF_BYTES };
   const epoch = store.storeEpoch();
   const check = () => {
     if (signal.aborted || store.storeEpoch() !== epoch) throw new ImportCancelled();
@@ -127,19 +169,50 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
   const { fp, key } = await digestFile(file, (done, total) => deps.onProgress({ phase: "hash", done, total }), check);
   check();
   if (manifest.books.some((b) => b.freeFp?.includes(fp))) return { kind: "free" };
-  let book: Manifest["books"][number] | undefined, edition: Edition | undefined;
+  let hit: { book: Manifest["books"][number]; edition: Edition } | undefined;
   for (const b of manifest.books) {
     const e = b.editions.find((x) => x.fp === fp);
-    if (e) { book = b; edition = e; break; }
+    if (e) { hit = { book: b, edition: e }; break; }
   }
-  if (!book || !edition) return { kind: "unknown" };
+
+  const data = new Uint8Array(await file.arrayBuffer());
+  let doc: PdfDoc;
+  try {
+    doc = await deps.openPdf(data);
+  } catch (err) {
+    if (hit) throw err;                                         // a known edition that will not open is a real error
+    return { kind: "unknown" };                                 // not a PDF whose pages can even be counted
+  }
+  check();
+  if (doc.pages > MAX_PDF_PAGES) { doc.close(); return { kind: "too-many-pages", pages: doc.pages, max: MAX_PDF_PAGES }; }
+  if (!hit) {
+    // No fingerprint matched. The manifest's page numbers are what place every cell, so an unrecognised copy of
+    // an edition still imports when its page count is exactly that edition's - but the hashes are keyed to the
+    // edition's own bytes, so nothing can be checked and every row is stored unverified. Only an unambiguous
+    // page count is accepted: two editions (or books) with the same count would leave the choice to chance.
+    const same = manifest.books.flatMap((b) => b.editions.filter((e) => e.pages === doc.pages).map((edition) => ({ book: b, edition })));
+    if (same.length !== 1) { doc.close(); return { kind: "unknown", pages: doc.pages }; }
+    hit = same[0];
+  }
+  const { book, edition } = hit;
+  const by: "hash" | "pages" = edition.fp === fp ? "hash" : "pages";
   const slug = book.slug, ed = edition.id;
+  if (by === "pages") {
+    // Re-picking a different copy of a book that is already unlocked from a recognised edition would overwrite
+    // its verified rows with unchecked ones. Refuse it: starting over from this copy is what Lock is for.
+    const rec = (await store.getBooks()).find((b) => b.slug === slug);
+    if (rec && book.editions.some((e) => e.fp === rec.fp)) { doc.close(); return { kind: "refused", book: slug, edition: ed }; }
+  }
 
   const plans: Plan[] = manifest.sections.filter((s) => s.book === slug).map((s) => {
     const fields = fieldsOf(s);
     const pages = sectionPages(s, fields);
     return { s, fields, last: pages.length ? Math.max(...pages) : 0 };
   });
+  // A file that ends before the book's last needed page would store a half-read book: refuse it instead. Every
+  // shipped edition covers every page its book needs, so this can only fire on a file that is too short.
+  const needed = Math.max(0, ...plans.map((p) => p.last));
+  if (doc.pages < needed) { doc.close(); return { kind: "short", book: slug, pages: doc.pages, needed }; }
   const prog = await store.getProgress(slug);
   const resumeAt = prog && prog.fp === fp ? prog.page : 0;     // pages up to here: sections stored, images saved
   const pending = plans.filter((p) => p.last === 0 || p.last > resumeAt); // a page-less one is (re)stored every run
@@ -148,7 +221,6 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
   const encode = deps.encodePage ?? webpPage;
 
   check();
-  const doc = await deps.openPdf(new Uint8Array(await file.arrayBuffer()));
   let lastAlive = -Infinity;
   const alive = () => {
     const t = Date.now();
@@ -159,9 +231,17 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
   let ocr: Promise<Ocr> | undefined;
   const getOcr = () => (ocr ??= deps.createOcr().then((o) => { deps.onAlive?.(); return o; })); // the model load can be slow
   try {
-    const pages = [...new Set(plans.flatMap((p) => sectionPages(p.s, p.fields)))]
-      .filter((p) => p >= 1 && p <= doc.pages)
-      .sort((a, b) => a - b);
+    // Every page has a number ≥ 1 (the manifest's schema) and is ≤ doc.pages (the `needed` guard above).
+    const pages = [...new Set(plans.flatMap((p) => sectionPages(p.s, p.fields)))].sort((a, b) => a - b);
+    if (deps.confirm) {
+      const read = pages.filter((p) => p > resumeAt).length;
+      check();
+      await deps.confirm({
+        book: slug, edition: ed, by, pages: doc.pages, read,
+        seconds: Math.round(read * EST_SECONDS_PER_PAGE), bytes: read * EST_BYTES_PER_PAGE,
+      });
+      check();
+    }
     for (const [k, p] of pages.entries()) {
       check();
       const rot = pageRotation(edition, p);
@@ -202,8 +282,9 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
       }
       deps.onProgress({ phase: "pages", done: k + 1, total: pages.length });
     }
-    // Sections whose pages lie beyond the end of this file (none in a good edition): stored as read so far.
-    const rest = pending.filter((pl) => results.has(pl.s.id));
+    // The only plans left now are page-less ones: with no page in the loop to trigger them (a book with no
+    // locked pages at all) they would otherwise never be stored.
+    const rest = pending.filter((pl) => pl.last === 0 && results.has(pl.s.id));
     check();
     if (rest.length) await store.putSections(rest.map((pl) => rebuildSection(pl.s, ed, results.get(pl.s.id)!)));
     check();
@@ -222,5 +303,5 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
     available += Object.keys(s.title?.h[ed]?.patch ?? {}).length;
     for (const b of s.blocks) if (b.type !== "image") available += Object.keys(b.h[ed]?.patch ?? {}).length;
   }
-  return { kind: "done", book: slug, edition: ed, rows, verified, unverified: rows - verified, patches: { available, ...stats } };
+  return { kind: "done", book: slug, edition: ed, rows, verified, unverified: rows - verified, by, patches: { available, ...stats } };
 }

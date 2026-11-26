@@ -127,6 +127,20 @@ export const putProgress = (slug: string, p: Progress): Promise<void> =>
 export const getProgress = (slug: string): Promise<Progress | undefined> =>
   run<Progress | undefined>([PROGRESS], "readonly", (tx) => tx.objectStore(PROGRESS).get(slug));
 
+/**
+ * Delete one book: its record, resume point, page images and sections. Keys are the slug, `slug/page` and a
+ * section id (`slug/...`), so no other book's content is touched.
+ */
+export const forgetBook = (slug: string): Promise<void> => {
+  const at = IDBKeyRange.bound(`${slug}/`, `${slug}/\uffff`);
+  return runVoid(ALL, "readwrite", (tx) => {
+    tx.objectStore(BOOKS).delete(slug);
+    tx.objectStore(PROGRESS).delete(slug);
+    tx.objectStore(PAGES).delete(at);
+    return tx.objectStore(CONTENT).delete(at);
+  });
+};
+
 let epoch = 0;
 /**
  * Bumped synchronously by every forgetAll() in this JS realm. A running import compares it before each

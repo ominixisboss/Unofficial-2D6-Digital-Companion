@@ -2,7 +2,7 @@ import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import * as store from "../src/lock/store";
 import { lockAll } from "../src/content";
-import { ImportCancelled, runImport } from "../src/lock/importer";
+import { ImportCancelled, MAX_PDF_BYTES, MAX_PDF_PAGES, runImport, type ImportPlan } from "../src/lock/importer";
 import { rebuildSection } from "../src/lock/rebuild";
 import { FILE, FP, FREE_FILE, MANIFEST, S1, S2, deps, fakes } from "./importfixture";
 // ------------------------------------------------------------------------------------------- localStorage
@@ -20,8 +20,9 @@ beforeEach(async () => {
 });
 afterEach(() => delete g.localStorage);
 
-// ------------------------------------------------------------------------------------------- tests
+const bytes = (s: string, n: number) => new TextEncoder().encode(s.repeat(n));
 
+// ------------------------------------------------------------------------------------------- tests
 describe("runImport", () => {
   it("reports the free version as free", async () => {
     const f = fakes();
@@ -29,17 +30,86 @@ describe("runImport", () => {
     expect(f.openPdf).not.toHaveBeenCalled();
   });
 
-  it("reports random bytes as unknown and never parses them", async () => {
+  it("reports bytes that are not a PDF as unknown, without storing anything", async () => {
     const f = fakes();
+    f.openPdf.mockRejectedValueOnce(new Error("not a pdf"));
     const junk = new Uint8Array(5000).map((_, i) => (i * 7919) & 255);
     expect(await runImport(new Blob([junk]), deps(f))).toEqual({ kind: "unknown" });
+    expect(f.openPdf).toHaveBeenCalledTimes(1);
+    expect(await store.getBooks()).toEqual([]);
+  });
+
+  it("reports a readable PDF whose page count is no edition's as unknown", async () => {
+    const f = fakes();
+    f.doc.pages = 9;
+    expect(await runImport(new Blob([bytes("unrecognised edition ", 3000)]), deps(f))).toEqual({ kind: "unknown", pages: 9 });
+    expect(await store.getBooks()).toEqual([]);
+  });
+
+  it("imports an unrecognised copy by page count, with every row unverified", async () => {
+    const f = fakes();
+    const r = await runImport(new Blob([bytes("a different copy of the codex ", 3000)]), deps(f));
+    expect(r).toEqual({ kind: "done", book: "codex", edition: "tablet", rows: 4, verified: 0, unverified: 4, by: "pages", patches: { available: 1, tried: 0, hit: 0 } });
+    const a = (await store.getSections()).find((s) => s.section.id === S1)!;
+    // every hashed field, the title included, fails the check: the hashes are keyed to another file's bytes
+    expect(a.unverified.sort()).toEqual(["-1:title", "0:0:0", "0:0:1", "0:1:0", "0:1:1", "0:2:0", "0:2:1"]);
+    const t = a.section.blocks[0];
+    expect(t.type === "table" && t.table.rows).toEqual([["Gold", "1O"], ["Si1ver", "Xyzzy"], ["Hemlet", "5"]]);
+    expect((await store.getBooks()).map((x) => [x.slug, x.edition])).toEqual([["codex", "tablet"]]);
+  });
+
+  it("offers the plan before reading, with the book, match, pages and estimates", async () => {
+    const f = fakes();
+    let plan: ImportPlan | undefined;
+    const r = await runImport(FILE, { ...deps(f), confirm: async (p) => { plan = p; } });
+    // 2 pages at the rough 3 s and 120 kB per page
+    expect(plan).toEqual({ book: "codex", edition: "tablet", by: "hash", pages: 2, read: 2, seconds: 6, bytes: 240_000 });
+    expect(r.kind).toBe("done");
+    expect(f.renders.length).toBeGreaterThan(0);
+  });
+
+  it("reads nothing when the plan is declined", async () => {
+    const f = fakes();
+    await expect(runImport(FILE, { ...deps(f), confirm: async () => { throw new ImportCancelled(); } })).rejects.toBeInstanceOf(ImportCancelled);
+    expect(f.renders).toEqual([]);
+    expect(await store.getBooks()).toEqual([]);
+    expect(await store.getSections()).toEqual([]);
+  });
+
+  it("refuses a page-count copy of a book already unlocked from a known edition", async () => {
+    const f = fakes();
+    await runImport(FILE, deps(f));
+    const r = await runImport(new Blob([bytes("a different copy of the codex ", 3000)]), deps(f));
+    expect(r).toEqual({ kind: "refused", book: "codex", edition: "tablet" });
+    // the recognised import is untouched: its verified rows stay verified
+    const a = (await store.getSections()).find((s) => s.section.id === S1)!;
+    expect(a.unverified).toEqual(["0:1:1"]);
+  });
+
+  it("refuses a file over the size limit without hashing or opening it", async () => {
+    const f = fakes();
+    const huge = { size: MAX_PDF_BYTES + 1 } as unknown as Blob;
+    expect(await runImport(huge, deps(f))).toEqual({ kind: "too-large", bytes: MAX_PDF_BYTES + 1, max: MAX_PDF_BYTES });
     expect(f.openPdf).not.toHaveBeenCalled();
   });
 
-  it("rejects truncated file", async () => {
+  it("refuses a document over the page limit before reading any page", async () => {
     const f = fakes();
-    expect(await runImport(FILE.slice(0, FILE.size >> 1), deps(f))).toEqual({ kind: "unknown" });
-    expect(f.openPdf).not.toHaveBeenCalled();
+    f.doc.pages = MAX_PDF_PAGES + 1;
+    expect(await runImport(FILE, deps(f))).toEqual({ kind: "too-many-pages", pages: MAX_PDF_PAGES + 1, max: MAX_PDF_PAGES });
+    expect(await store.getBooks()).toEqual([]);
+    expect(f.renders).toEqual([]);
+  });
+
+  it("refuses a file that stops before the book's last needed page", async () => {
+    const f = fakes();
+    const m = {
+      ...MANIFEST,
+      sections: [...MANIFEST.sections, { id: "codex/p3-1", book: "codex", level: 2, chapter: null, pages: [3], blocks: [] }],
+    } as typeof MANIFEST;
+    expect(await runImport(FILE, { ...deps(f), manifest: m })).toEqual({ kind: "short", book: "codex", pages: 2, needed: 3 });
+    expect(await store.getSections()).toEqual([]);
+    expect(await store.getBooks()).toEqual([]);
   });
 
   it("leaves localStorage alone (the main thread remaps legacy ids)", async () => {
@@ -53,7 +123,7 @@ describe("runImport", () => {
     const phases: string[] = [];
     const r = await runImport(FILE, deps(f, undefined, (p) => phases.push(p.phase)));
     // Table 1: rows 0 (confusion) and 2 (patch) verify, row 1 ("Xyzzy") does not. Table 2: its dice cell is unlocated.
-    expect(r).toEqual({ kind: "done", book: "codex", edition: "tablet", rows: 4, verified: 2, unverified: 2, patches: { available: 1, tried: 1, hit: 1 } });
+    expect(r).toEqual({ kind: "done", book: "codex", edition: "tablet", rows: 4, verified: 2, unverified: 2, by: "hash", patches: { available: 1, tried: 1, hit: 1 } });
     expect(phases).toContain("hash");
     expect(phases).toContain("pages");
     const got = new Map((await store.getSections()).map((s) => [s.section.id, s]));
@@ -77,7 +147,9 @@ describe("runImport", () => {
     expect((await store.getSections()).map((s) => s.section.id)).toEqual([S1]);
 
     const f2 = fakes();
-    const r = await runImport(FILE, deps(f2));
+    let plan: ImportPlan | undefined;
+    const r = await runImport(FILE, { ...deps(f2), confirm: async (p) => { plan = p; } });
+    expect(plan).toMatchObject({ pages: 2, read: 1, seconds: 3, bytes: 120_000 }); // only the page it has left to read
     expect(f2.reads.length).toBeGreaterThan(0);
     expect(f2.reads.every((p) => p === 2)).toBe(true);
     expect(r).toMatchObject({ kind: "done", rows: 4, verified: 2, unverified: 2 });

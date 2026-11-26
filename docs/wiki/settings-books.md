@@ -30,8 +30,8 @@ Once a book is unlocked, its pages and tables turn up in the Library, [Tables](t
 1. Open **Settings** (the cog at the top right) and choose **Books** in the side menu.
 2. Find your book in the list. A locked book reads "Locked". Realm and Lairs Omnibus also say what they add, for example "Locked · adds Realm".
 3. Press **Unlock a book…**.
-4. Pick the PDF on your computer or phone. You do not say which book it is: the app recognises it.
-5. Watch the progress line under the buttons. It first says "Checking the file", then "Reading page 16 of 39", with a **Cancel** button.
+4. Pick the PDF on your computer or phone. You do not say which book it is: the app recognises it. A copy that is not the exact file the app was built around is still accepted when it has the same number of pages as one known edition, but then nothing can be checked against the book, so every row is saved unverified (see [Rows that are not verified](#rows-that-are-not-verified)).
+5. Before anything is read, the app asks you to confirm: the book and edition, whether the PDF matched the file it knows by its fingerprint or only by its page count, how many pages, and a rough time and space. Press **Start reading** to go ahead, or **Cancel** and nothing is read. Then watch the progress line. It first says "Checking the file", then "Reading page 16 of 39", with a **Cancel** button.
 6. When it finishes, a line tells you the result, for example "Animal Companions unlocked: 291 of 312 rows verified; 21 need checking." The book's status in the list changes to "Unlocked".
 
 ![The Books list in Settings with every addon book locked, and the Unlock a book and Lock buttons](images/settings-books-list.jpg)
@@ -46,8 +46,9 @@ Once a book is unlocked, its pages and tables turn up in the Library, [Tables](t
 - **It takes a while.** The app reads every page, and reads the pictures of tables with text recognition. A short book took under a minute on the test computer. A 200-page book took around ten minutes. Keep the tab open until it finishes.
 - **You can stop and carry on.** Press **Cancel**, or close the tab, and the pages already read are kept. The book shows "Partly read: pick the PDF again to finish". Press **Unlock a book…** and pick the same PDF, and it carries on from where it stopped.
 - **You only do this once per device.** After a book is unlocked the app keeps what it needs, so you do not need the PDF again, even after you close the browser. A different browser, a private window or another device needs its own unlock.
+- **There are limits.** A file over 400 MB, or a PDF with more than 600 pages, is not read at all. A copy that is not the exact edition is refused when that book is already unlocked from a recognised edition, because it would replace verified rows with unchecked ones. The result then offers **Replace <book> with this copy**, which deletes only that book's saved text and page images and reads this copy instead, and **Just reset <book>**, which deletes that one book and leaves it locked. Either way your other books stay unlocked.
 - **Your PDF never leaves your device.** It is read on this device only and is never uploaded.
-- **Unlocking can fail.** The app tells you why: "That PDF isn't a supported edition. Nothing was read from it.", "That's the free version of the book. Its tables are already included, so there is nothing to unlock.", "This device is out of storage space for the book." or "The PDF could not be read." If this browser cannot save books (some private modes), the Books card says so and **Unlock a book…** is greyed out.
+- **Unlocking can fail.** The app tells you why: "That PDF isn't a supported edition (it has 152 pages). Nothing was read from it.", "That PDF has 138 pages, but Legendary Dungeon's tables need 139. Nothing was read from it." (a file that stops before the last table), "That's the free version of the book. Its tables are already included, so there is nothing to unlock.", "This device is out of storage space for the book." or "The PDF could not be read." If this browser cannot save books (some private modes), the Books card says so and **Unlock a book…** is greyed out.
 
 ## Locked placeholders
 
@@ -76,7 +77,7 @@ Unlock the core book exactly as above, with the Void core PDF (it reads about 22
 
 ## Rows that are not verified
 
-When the app reads a table from your PDF, it checks each cell against a fingerprint of the original. Cells that match are **verified**. Cells that text recognition could not read with certainty stay **unverified**. The result line and the book's status count them: "291 of 312 rows verified".
+When the app reads a table from your PDF, it checks each cell against a fingerprint of the original. Cells that match are **verified**. If your PDF only matched a known edition by its page count, no cell can be checked at all: every row is saved unverified, the result line says "Not hash-verified", and the book's status reads "not hash-verified (the PDF matched by page count only)". Cells that text recognition could not read with certainty stay **unverified**. The result line and the book's status count them: "291 of 312 rows verified".
 
 An unverified cell is shown with a faint highlight and a small picture button. To check it:
 
@@ -90,7 +91,7 @@ To correct a wrong cell yourself, open the page in the [Library](library.html) a
 
 ## Check rows with Claude (optional)
 
-If many rows are unverified, your own copy of Claude Code can read them from your PDF for you. Nothing is sent to anyone except what you give your Claude Code yourself.
+If many rows are unverified, your own copy of Claude Code can read them from your PDF for you. Nothing is sent to anyone except what you give your Claude Code yourself. This is not offered for a book whose PDF matched only by page count: no row of it can be confirmed against the book, so the app hides those buttons and tells you to compare the page images instead.
 
 1. In Settings → Books, unlock the book first. The checking needs the book's key on this device. If it is not unlocked, you get "Unlock this book from its PDF first".
 2. Further down the Books card, in **Check rows with Claude**, find your book. Choose **Unverified** (only the cells that could not be checked) or **All** in the "Rows" box.

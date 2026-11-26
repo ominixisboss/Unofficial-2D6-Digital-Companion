@@ -8,7 +8,9 @@ import type { Book, Section } from "./types";
 import { applyFixes, getFixes } from "./fixes";
 import { game, isVoid } from "./games";
 import { validateManifest, type Manifest } from "./lock/manifest";
-import { StoreError, forgetAll, getBooks, getSections, putSections, useGameStore, type StoredSection } from "./lock/store";
+import {
+  StoreError, forgetAll, forgetBook as forgetBookStore, getBooks, getSections, putSections, useGameStore, type StoredSection,
+} from "./lock/store";
 
 export interface Locked { book: string; bookName: string; page: number }
 export type ContentResult =
@@ -225,19 +227,38 @@ export function refreshFixes(): void {
 }
 
 /**
- * Forgets every unlocked book. The generation is bumped first, so nothing begun before this call can still be
- * added; then `before` runs (Books stops its import Worker and waits for a pack import), then every addUnlocked
- * in flight is waited for, and only then is the store cleared. Throws a StoreError if it can't be cleared.
+ * Makes a forget safe: the generation is bumped first, so nothing begun before this call can still be added;
+ * then `before` runs (Books stops its import Worker and waits for a pack import); then every addUnlocked in
+ * flight is waited for. Nothing can land in the store once this resolves.
  */
-export async function lockAll(before?: () => Promise<void>): Promise<void> {
+async function settleWrites(before?: () => Promise<void>): Promise<void> {
   generation++;
   try {
     await before?.();
   } finally {
     await Promise.allSettled([...inflight]);
   }
+}
+
+/**
+ * Forgets every unlocked book (see settleWrites for the order). Throws a StoreError if it can't be cleared.
+ */
+export async function lockAll(before?: () => Promise<void>): Promise<void> {
+  await settleWrites(before);
   await forgetAll();
   unlocked = new Map();
+  fire(true);
+}
+
+/**
+ * Forgets one unlocked book (its record, text and page images) and leaves every other book alone: used to
+ * replace a book with another copy of it, or to reset just that one. It is a lock for that book, so a write
+ * that began earlier (a pack import, say) is refused instead of restoring the book (see settleWrites).
+ */
+export async function forgetBook(slug: string, before?: () => Promise<void>): Promise<void> {
+  await settleWrites(before);
+  await forgetBookStore(slug);
+  unlocked = new Map([...unlocked].filter(([, u]) => u.section.book !== slug));
   fire(true);
 }
 

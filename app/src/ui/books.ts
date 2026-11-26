@@ -1,8 +1,8 @@
 // Settings → Books: each book's status, "Unlock a book…" (the owner's PDF, read on this device by the import
 // Worker), progress with Cancel, the report, and Lock / forget my books.
 import { settingsSection } from "./settingsnav";
-import { LockedDuringImport, addUnlocked, bookInfo, bookName, hasFreeEdition, devOpen, lockAll, lockGeneration, manifest, onContentChange, storeAvailable, unlockedRows } from "../content";
-import type { ImportProgress, ImportReport } from "../lock/importer";
+import { LockedDuringImport, addUnlocked, bookInfo, bookName, forgetBook, hasFreeEdition, devOpen, lockAll, lockGeneration, manifest, onContentChange, storeAvailable, unlockedRows } from "../content";
+import type { ImportPlan, ImportProgress, ImportReport } from "../lock/importer";
 import { remapLegacy } from "../lock/legacy";
 import type { FromWorker, ImportPaths, ToWorker } from "../lock/import.worker";
 import { rowCounts } from "../lock/rebuild";
@@ -38,6 +38,8 @@ interface Job {
   since: number;
   /** Stops the stall watchdog (and its visibility listener). */
   quiet(): void;
+  /** The user confirmed the plan: let the run read, and restart the stall watchdog. */
+  go(): void;
 }
 
 let job: Job | null = null;
@@ -45,10 +47,14 @@ let job: Job | null = null;
 let report: Raw | string = ""; // markup, or plain text (escaped where it is shown)
 /** The book an Unlock… button asked for, until an import starts. */
 let hint: string | null = null;
-/** Edition per finished book (from its BookRecord), for the verified-row figures. */
-let editions = new Map<string, string>();
+/** Edition per finished book (from its BookRecord), and whether its PDF matched an edition's fingerprint. */
+let editions = new Map<string, { ed: string; byHash: boolean }>();
 /** Books with a stored resume point but no BookRecord: a run stopped part-way. */
 let partial = new Set<string>();
+/** The refused page-count copy and the book it would replace, until the user decides. */
+let refused: { file: Blob; book: string } | null = null;
+/** The plan of the run waiting for its Start reading, if one is. */
+let planned: ImportPlan | null = null;
 const redraws = new Set<() => void>();
 const redraw = () => { for (const fn of [...redraws]) fn(); };
 
@@ -75,7 +81,10 @@ async function devUnlockAll(): Promise<void> {
 export async function refreshBookState(): Promise<void> {
   try {
     const recs = await getBooks();
-    editions = new Map(recs.map((b) => [b.slug, b.edition]));
+    editions = new Map(recs.map((b) => {
+      const e = manifest().books.find((x) => x.slug === b.slug)?.editions.find((x) => x.id === b.edition);
+      return [b.slug, { ed: b.edition, byHash: !e || e.fp === b.fp }];
+    }));
     const next = new Set<string>();
     for (const b of manifest().books) {
       if (b.free || editions.has(b.slug)) continue;
@@ -116,9 +125,21 @@ const nameOf = (slug: string) => bookName(slug);
 
 function reportHtml(r: ImportReport): Raw {
   if (r.kind === "free") return html`That's the free version of the book. Its tables are already included, so there is nothing to unlock.`;
-  if (r.kind === "unknown") return html`That PDF isn't a supported edition. Nothing was read from it.`;
+  if (r.kind === "unknown")
+    return html`That PDF isn't a supported edition${r.pages ? html` (it has ${n(r.pages)} pages)` : ""}. Nothing was read from it.`;
+  if (r.kind === "short")
+    return html`That PDF has ${n(r.pages)} pages, but <em>${nameOf(r.book)}</em>'s tables need ${n(r.needed)}. Nothing was read from it.`;
+  if (r.kind === "refused")
+    return html`Nothing was read: <em>${nameOf(r.book)}</em> is already unlocked from a recognised edition, and <strong class="warn">this copy would replace its verified rows with unchecked ones.</strong> Replace just that book below to use this copy instead.`;
+  if (r.kind === "too-large")
+    return html`That file is too big to read here (${n(Math.round(r.bytes / 1_000_000))} MB; the limit is ${n(Math.round(r.max / 1_000_000))} MB). Nothing was read from it.`;
+  if (r.kind === "too-many-pages")
+    return html`That PDF has ${n(r.pages)} pages; the importer reads at most ${n(r.max)}. Nothing was read from it.`;
   const need = r.unverified ? `${n(r.unverified)} need checking` : "all of them verified";
-  return html`<strong><em>${nameOf(r.book)}</em> unlocked:</strong> ${n(r.verified)} of ${n(r.rows)} rows verified; ${need}.`;
+  const warn = r.by === "pages"
+    ? html`<br><strong class="warn">⚠ Not hash-verified:</strong> this PDF matched <em>${nameOf(r.book)}</em> by page count only, so none of its rows could be checked against the book. The page images are saved beside the rows: compare a table with its page before you trust it.`
+    : "";
+  return html`<strong><em>${nameOf(r.book)}</em> unlocked:</strong> ${n(r.verified)} of ${n(r.rows)} rows verified; ${need}.${warn}`;
 }
 
 export function errorHtml(m: Extract<FromWorker, { type: "error" }>): Raw {
@@ -167,6 +188,8 @@ export function startImport(file: Blob, o: { worker?: () => WorkerLike; paths?: 
   if (job) return job.settled;
   if (!manifest().books.some((b) => !b.free && bookInfo(b.slug).unlocked)) void persist(); // the first unlock
   hint = null;
+  refused = null;
+  planned = null;
   report = "";
   const worker = (o.worker ?? moduleWorker)();
   let settle = () => {};
@@ -176,11 +199,12 @@ export function startImport(file: Blob, o: { worker?: () => WorkerLike; paths?: 
   // Worker may be throttled) and starts afresh when the page is shown again.
   let stall: ReturnType<typeof setTimeout> | undefined;
   let feeding = true;                                              // until the report arrives
+  let planning = false;                                            // waiting for the user's confirmation
   const doc = typeof document === "undefined" ? undefined : document;
   const clear = () => { clearTimeout(stall); stall = undefined; };
   const watch = () => {
     clear();
-    if (feeding && !doc?.hidden) stall = setTimeout(() => end(STALLED), o.stallMs ?? STALL_MS);
+    if (feeding && !planning && !doc?.hidden) stall = setTimeout(() => end(STALLED), o.stallMs ?? STALL_MS);
   };
   const onVisibility = () => watch();
   doc?.addEventListener("visibilitychange", onVisibility);
@@ -189,12 +213,14 @@ export function startImport(file: Blob, o: { worker?: () => WorkerLike; paths?: 
     clear();
     doc?.removeEventListener("visibilitychange", onVisibility);
   };
-  const j: Job = { worker, progress: null, locking: false, finishing: null, settled, since: lockGeneration(), quiet };
+  const j: Job = { worker, progress: null, locking: false, finishing: null, settled, since: lockGeneration(), quiet,
+    go: () => { planning = false; watch(); worker.postMessage({ type: "go" }); } };
   job = j;
   let ended = false;
   const end = (h: Raw | string) => {
     if (ended) return;
     ended = true;
+    planned = null;
     quiet();
     if (!j.locking) report = h;
     void refreshBookState(); // a stall or a Worker error leaves pages in the store too: show "partly read", not "locked"
@@ -209,12 +235,18 @@ export function startImport(file: Blob, o: { worker?: () => WorkerLike; paths?: 
     const m = e.data as FromWorker | null | undefined;
     if (!m || typeof m !== "object") return;
     if (m.type === "alive") watch();
-    else if (m.type === "progress") {
+    else if (m.type === "plan") {
+      planning = true;                                             // a user deciding is not a stalled run
+      planned = m.plan;
+      watch();
+      redraw();
+    } else if (m.type === "progress") {
       watch();
       j.progress = { phase: m.phase, done: m.done, total: m.total };
       redraw();
     } else if (m.type === "report") {
       quiet();                                                     // the Worker is done; the rest is ours
+      refused = m.report.kind === "refused" ? { file, book: m.report.book } : null;
       j.finishing = finish(m.report, j).then(
         () => end(reportHtml(m.report)),
         (err) => end(err instanceof StoreError && err.kind === "quota" ? "This device is out of storage space for the book." : "The book could not be saved on this device."),
@@ -237,6 +269,41 @@ function cancel(): void {
 }
 
 export const LOCK_FAILED = "Couldn't lock your books: storage isn't available. Try again or clear this site's data.";
+export const REPLACE_FAILED = "Couldn't replace the book: storage isn't available. Nothing was changed.";
+export const RESET_FAILED = "Couldn't reset the book: storage isn't available. Nothing was changed.";
+
+/** Pack imports in flight: they hold a lock generation from before a forget, so it waits for them. */
+const waitPacks = async (): Promise<void> => { while (packRuns.size) await Promise.allSettled([...packRuns]); };
+
+/**
+ * The answer to a refused page-count copy: forget that one book (text, page images, resume point) and leave
+ * every other book unlocked. "replace" then reads the refused copy instead; "reset" leaves the book locked.
+ * Resolves with the file to import, or null when declined or when there is nothing to read.
+ */
+async function dropRefused(what: "replace" | "reset", ask: (q: string) => boolean): Promise<Blob | null> {
+  const r = refused;
+  if (!r) return null;
+  const name = bookName(r.book);
+  const q = what === "replace"
+    ? `Replace ${name}? Its saved text and page images are deleted from this device and this copy is read instead. Your other books are not touched.`
+    : `Reset ${name}? Its saved text and page images are deleted from this device and the book goes back to locked. Your other books are not touched.`;
+  if (!ask(q)) return null;
+  refused = null;
+  try {
+    await forgetBook(r.book, waitPacks);          // a lock for that book: no write begun earlier can restore it
+  } catch {
+    refused = r;                                  // nothing was deleted: keep the choice on screen
+    report = what === "replace" ? REPLACE_FAILED : RESET_FAILED;
+    redraw();
+    return null;
+  }
+  await refreshBookState();
+  return what === "replace" ? r.file : null;
+}
+
+export const replaceRefused = (ask: (q: string) => boolean = (q) => confirm(q)): Promise<Blob | null> => dropRefused("replace", ask);
+/** Forgets the refused book and leaves it locked, without reading the refused copy. */
+export const resetRefused = (ask: (q: string) => boolean = (q) => confirm(q)): Promise<Blob | null> => dropRefused("reset", ask);
 
 /**
  * Lock: confirm, stop a running import and any pack import, then forget. lockAll() bumps the lock generation
@@ -259,7 +326,7 @@ export async function lockBooks(ask: (q: string) => boolean = (q) => confirm(q))
         j.worker.terminate();
         if (job === j) job = null;
       }
-      while (packRuns.size) await Promise.allSettled([...packRuns]);
+      await waitPacks();
     });
   } catch {
     report = LOCK_FAILED;
@@ -268,6 +335,7 @@ export async function lockBooks(ask: (q: string) => boolean = (q) => confirm(q))
     pending = null;
     leftAsIs = [];
     claudeNote = "";
+    refused = null;
     redraw();
   }
   report = "Books locked. Their saved text and page images were deleted from this device.";
@@ -284,10 +352,32 @@ export function bookStatus(slug: string): string {
   const open = sections.filter((s) => unlockedRows(s.id)).length;
   if (!open) return sections.some((s) => devOpen(s.id)) ? "🔒 Locked · readable here from the development library" : "🔒 Locked";
   const part = open < sections.length ? "Partly unlocked" : "Unlocked";
-  const ed = editions.get(slug);
-  if (!ed) return part;
-  const { rows, verified } = rowCounts(sections, ed, unlockedRows);
-  return `${part} · ${n(verified)} of ${n(rows)} rows verified`;
+  const info = editions.get(slug);
+  if (!info) return part;
+  const { rows, verified } = rowCounts(sections, info.ed, unlockedRows);
+  // A copy that matched by page count only: its rows can never be checked against the shipped hashes.
+  const byPages = info.byHash ? "" : " · ⚠ not hash-verified (the PDF matched by page count only)";
+  return `${part} · ${n(verified)} of ${n(rows)} rows verified${byPages}`;
+}
+
+/** The status line, with "not hash-verified" held on one line (its hyphen is a break opportunity at narrow widths). */
+function statusHtml(slug: string): Raw {
+  const s = bookStatus(slug);
+  const keep = "⚠ not hash-verified";
+  const at = s.indexOf(keep);
+  if (at < 0) return html`${s}`;
+  return html`${s.slice(0, at)}<span class="nowrap">${keep}</span>${s.slice(at + keep.length)}`;
+}
+
+/** The estimate offered before a run starts: what it will read, how it was recognised, and roughly what it costs. */
+function planHtml(p: ImportPlan): Raw {
+  const mins = p.seconds < 90 ? "about a minute" : `about ${n(Math.round(p.seconds / 60))} minutes`;
+  const mb = Math.round(p.bytes / 1_000_000);
+  const space = mb < 1 ? "under 1 MB" : `about ${n(mb)} MB`;
+  const match = p.by === "hash"
+    ? "matched by fingerprint, so its rows can be verified"
+    : "matched by page count only, so its rows will be saved unverified";
+  return html`<div class="books-plan" role="status"><p><strong>Read <em>${nameOf(p.book)}</em> (${p.edition} edition)?</strong></p><p class="muted">${n(p.read)} of ${n(p.pages)} pages \u00b7 ${match} \u00b7 ${mins} \u00b7 ${space} on this device.</p><div class="step-actions">${button("Start reading", { icon: "key-round", variant: "primary", attrs: html`data-books="go"` })}${button("Cancel", { icon: "x", variant: "ghost", attrs: html`data-books="cancel"` })}</div></div>`;
 }
 
 function progressHtml(p: ImportProgress | null): Raw {
@@ -302,6 +392,9 @@ function progressHtml(p: ImportProgress | null): Raw {
 /** What the Claude import last did (plain text), and the rows still waiting for "Keep anyway". */
 let claudeNote = ""; // plain text
 const SAVE_FAILED = "Couldn't save the checked rows. Nothing was changed.";
+/** A reset or a Lock began while the pack ran: the gateway refused its write, so it is reported, not dropped. */
+const PACK_STALE = "That checked-rows file wasn't applied: a book was replaced on this device while it ran. Nothing was changed; import it again.";
+const KEEP_STALE = "That row wasn't kept: a book was replaced on this device while it ran. Nothing was changed.";
 /** Rows of the last import that were already verified and so left as they were (ids). */
 let leftAsIs: string[] = [];
 /** Scope choice per book, kept across redraws. */
@@ -311,12 +404,16 @@ let pending: { book: string; edition: string; key: Uint8Array; items: PackItem[]
 let importFor: string | null = null;
 
 const NEEDS_UNLOCK = "Unlock this book from its PDF first";
+const BY_PAGES = "That book's PDF matched by page count only, so its rows can't be checked against the book. Compare them with the saved page images instead.";
+/** False for a book whose PDF matched an edition by page count only: its text can never be confirmed. */
+const byHash = (slug: string): boolean => editions.get(slug)?.byHash !== false;
 const MAX_PACK_BYTES = 40_000_000;
 
 /** The to-do file's JSON for a book, or a note when the book has no key on this device yet. */
 export async function exportTodo(slug: string, scope: TodoScope): Promise<{ json: string; count: number } | { note: string }> {
   const rec = (await getBooks()).find((b) => b.slug === slug);
   if (!rec) return { note: NEEDS_UNLOCK };
+  if (!byHash(slug)) return { note: BY_PAGES };
   const todo = makeTodo(slug, rec.edition, scope);
   return { json: JSON.stringify(todo), count: todo.items.length };
 }
@@ -340,6 +437,7 @@ async function importPack(slug: string, file: Blob, since: number): Promise<stri
   leftAsIs = [];
   const rec = (await getBooks()).find((b) => b.slug === slug);
   if (!rec) return (claudeNote = NEEDS_UNLOCK);
+  if (!byHash(slug)) return (claudeNote = BY_PAGES);
   let pack;
   try {
     if (file.size > MAX_PACK_BYTES) throw new ValidationError("size");
@@ -354,7 +452,7 @@ async function importPack(slug: string, file: Blob, since: number): Promise<stri
   try {
     r = await applyPack(pack, rec.key, [], { since });
   } catch (e) {
-    return (claudeNote = e instanceof LockedDuringImport ? "" : SAVE_FAILED);   // locked meanwhile: Lock clears the note
+    return (claudeNote = e instanceof LockedDuringImport ? PACK_STALE : SAVE_FAILED); // a Lock clears the note itself
   }
   leftAsIs = r.alreadyVerified;
   if (r.mismatched.length) pending = { book: slug, edition: rec.edition, key: rec.key, items: r.mismatched };
@@ -379,7 +477,7 @@ async function keep(id: string, since: number): Promise<void> {
   try {
     await applyPack({ book: p.book, edition: p.edition, items: [it] }, p.key, [id], { since });
   } catch (e) {
-    if (!(e instanceof LockedDuringImport)) claudeNote = SAVE_FAILED;
+    claudeNote = e instanceof LockedDuringImport ? KEEP_STALE : SAVE_FAILED;
     return;
   }
   p.items = p.items.filter((x) => x.id !== id);
@@ -402,6 +500,10 @@ function claudeHtml(): Raw {
   const books = manifest().books.filter((b) => !b.free);
   const rows = html`${books.map((b) => {
     const slug = b.slug;
+    // The hashes are keyed to the edition's own bytes, so a copy that matched by page count can never confirm
+    // text: a checked pack would come back mismatched row for row. Point at the saved page images instead.
+    if (!byHash(slug))
+      return html`<p class="muted set-note" data-claude-book="${slug}"><em>${bookName(slug)}</em>: its PDF matched by page count only, so no row can be checked against the book. Compare each unverified row with its page image instead.</p>`;
     return html`<div class="step-actions" data-claude-book="${slug}"><span><em>${bookName(b.slug)}</em></span><label class="muted">Rows <select data-claude="scope" aria-label="Rows to export for ${b.name}"><option value="unverified"${scopes.get(b.slug) !== "all" ? " selected" : ""}>Unverified</option><option value="all"${scopes.get(b.slug) === "all" ? " selected" : ""}>All</option></select></label>${button("Export rows to check", { icon: "download", variant: "ghost", size: "sm", attrs: html`data-claude="export" data-book="${slug}"` })}${button("Import checked rows", { icon: "upload", variant: "ghost", size: "sm", attrs: html`data-claude="import" data-book="${slug}"` })}</div>`;
   })}`;
   const list = pending?.items.length
@@ -450,7 +552,7 @@ export function renderBooks(host: HTMLElement): () => void {
     // the Codex is two entries: "Codex Free" (built in, shown until the full book is unlocked) and "Codex Full"
     const freeRows = books.filter((b) => hasFreeEdition(b.slug) && !bookInfo(b.slug).unlocked).map((b) => html`<li data-book="${b.slug}-free"><strong>Codex Free</strong> <span class="muted">Free · included</span></li>`);
     setHTML(host, html`${supportNoteBody()}<ul class="book-status">${freeRows}${books.map((b) =>
-        html`<li data-book="${b.slug}"${asked?.slug === b.slug ? html` class="is-asked"` : ""}><strong>${bookName(b.slug)}</strong> <span class="muted">${bookStatus(b.slug)}${toolsOfBook(b.slug).length ? ` · adds ${toolsOfBook(b.slug).join(", ")}` : ""}</span></li>`)}</ul>${(asked ? html`<p class="books-hint">🔒 Open your <em>${bookName(asked.slug)}</em> PDF to unlock</p>` : "")}<input type="file" accept=".pdf,application/pdf" data-books="file" hidden><div class="step-actions">${button("Unlock a book…", { icon: "key-round", variant: "primary", attrs: html`data-books="pick"${job || !canStore ? " disabled" : ""}` })}${button("Lock / forget my books", { icon: "trash", variant: "danger", attrs: html`data-books="lock"` })}${devUnlockButton(canStore)}</div>${(job ? html`<div class="books-progress" role="status">${progressHtml(job.progress)}${button("Cancel", { icon: "x", variant: "ghost", size: "sm", attrs: html`data-books="cancel"` })}</div>` : "")}${(report ? html`<p class="books-report" role="status">${report}</p>` : "")}${(canStore ? "" : html`<p class="muted set-note">Saved books can't be read in this browser mode, so nothing can be unlocked here.</p>`)}${claudeHtml()}<p class="muted set-note">Your PDF is read on this device only: it is never uploaded. Once a book is unlocked the app keeps what it needs, so the PDF isn't needed again.</p>`);
+        html`<li data-book="${b.slug}"${asked?.slug === b.slug ? html` class="is-asked"` : ""}><strong>${bookName(b.slug)}</strong> <span class="muted">${statusHtml(b.slug)}${toolsOfBook(b.slug).length ? ` · adds ${toolsOfBook(b.slug).join(", ")}` : ""}</span></li>`)}</ul>${(asked ? html`<p class="books-hint">🔒 Open your <em>${bookName(asked.slug)}</em> PDF to unlock</p>` : "")}<input type="file" accept=".pdf,application/pdf" data-books="file" hidden><div class="step-actions">${button("Unlock a book…", { icon: "key-round", variant: "primary", attrs: html`data-books="pick"${job || !canStore ? " disabled" : ""}` })}${button("Lock / forget my books", { icon: "trash", variant: "danger", attrs: html`data-books="lock"` })}${devUnlockButton(canStore)}</div>${(planned ? planHtml(planned) : "")}${(job && !planned ? html`<div class="books-progress" role="status">${progressHtml(job.progress)}${button("Cancel", { icon: "x", variant: "ghost", size: "sm", attrs: html`data-books="cancel"` })}</div>` : "")}${(report ? html`<p class="books-report" role="status">${report}</p>` : "")}${(refused ? html`<div class="step-actions">${button(`Replace ${bookName(refused.book)} with this copy`, { icon: "trash", variant: "danger", attrs: html`data-books="replace"` })}${button(`Just reset ${bookName(refused.book)}`, { icon: "x", variant: "ghost", attrs: html`data-books="reset"` })}</div>` : "")}${(canStore ? "" : html`<p class="muted set-note">Saved books can't be read in this browser mode, so nothing can be unlocked here.</p>`)}${claudeHtml()}<p class="muted set-note">Your PDF is read on this device only: it is never uploaded. Once a book is unlocked the app keeps what it needs, so the PDF isn't needed again.</p>`);
   };
   const onClick = (e: Event) => {
     const c = (e.target as HTMLElement).closest<HTMLElement>("[data-claude]");
@@ -463,7 +565,10 @@ export function renderBooks(host: HTMLElement): () => void {
     const act = b.dataset.books;
     if (act === "pick") host.querySelector<HTMLInputElement>('[data-books="file"]')?.click();
     else if (act === "cancel") cancel();
+    else if (act === "go") { planned = null; redraw(); job?.go(); }
     else if (act === "lock") void lockBooks();
+    else if (act === "replace") void replaceRefused().then((f) => { if (f) void startImport(f); }).catch(() => { report = REPLACE_FAILED; redraw(); });
+    else if (act === "reset") void resetRefused().then(() => void redraw()).catch(() => { report = RESET_FAILED; redraw(); });
     else if (import.meta.env.DEV && act === "dev-unlock") void devUnlockAll();
   };
   const onChange = (e: Event) => {
