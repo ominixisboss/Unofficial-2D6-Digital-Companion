@@ -1,11 +1,11 @@
 // The import Web Worker (a Vite module worker): runs runImport off the main thread with the vendored,
 // same-origin pdf.js and Tesseract files. Protocol:
-//   in:  { type: "start", file, manifest, paths }  |  { type: "go" }  |  { type: "cancel" }
+//   in:  { type: "start", file, manifest, paths }  |  { type: "go", ocr }  |  { type: "cancel" }
 //   out: { type: "progress", phase, done, total }  |  { type: "alive" }  |  { type: "plan", plan }  |  { type: "report", report }  |  { type: "error", cancelled, name, kind? }
 // The run pauses on "plan" until "go" (or "cancel") arrives.
 // An error carries only its name (and a StoreError's kind), never its message, which could quote the file.
 // The file stays in this page's memory: nothing is uploaded, and no book text is logged or posted back.
-import { ImportCancelled, runImport, type ImportPlan, type ImportProgress, type ImportReport } from "./importer";
+import { ImportCancelled, runImport, type ImportChoice, type ImportPlan, type ImportProgress, type ImportReport } from "./importer";
 import type { Manifest } from "./manifest";
 import { createOcr } from "./ocr";
 import { openPdf } from "./pdf";
@@ -22,7 +22,7 @@ export interface ImportPaths {
 
 export type ToWorker =
   | { type: "start"; file: Blob; manifest: Manifest; paths: ImportPaths; game?: string }
-  | { type: "go" }                                                // the user confirmed the plan: start reading
+  | { type: "go"; ocr: boolean }                                  // the user confirmed the plan: start reading
   | { type: "cancel" };
 export type FromWorker =
   | ({ type: "progress" } & ImportProgress)
@@ -34,7 +34,7 @@ export type FromWorker =
 const ctx = self as unknown as { onmessage: ((e: MessageEvent<ToWorker>) => void) | null; postMessage(m: FromWorker): void };
 let running: AbortController | null = null;
 /** Resolves the run's pending confirm(); set while the page is being asked. */
-let go: (() => void) | null = null;
+let go: ((ocr: boolean) => void) | null = null;
 
 ctx.onmessage = async (e) => {
   const m = e.data;
@@ -45,7 +45,7 @@ ctx.onmessage = async (e) => {
   if (m.type === "go") {
     const resume = go;
     go = null;
-    resume?.();
+    resume?.(m.ocr === true);
     return;
   }
   if (m.type !== "start" || running) return;
@@ -60,8 +60,8 @@ ctx.onmessage = async (e) => {
       signal: ac.signal,
       onProgress: (p) => ctx.postMessage({ type: "progress", ...p }),
       onAlive: () => ctx.postMessage({ type: "alive" }),
-      confirm: (plan) => new Promise<void>((resolve, reject) => {
-        go = resolve;
+      confirm: (plan) => new Promise<ImportChoice>((resolve, reject) => {
+        go = (ocr) => resolve({ ocr });
         ac.signal.addEventListener("abort", () => reject(new ImportCancelled()), { once: true });
         ctx.postMessage({ type: "plan", plan });
       }),

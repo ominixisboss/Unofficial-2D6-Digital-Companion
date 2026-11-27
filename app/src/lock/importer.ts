@@ -32,6 +32,8 @@ export const MAX_PDF_PAGES = 600;
 const EST_SECONDS_PER_PAGE = 3;
 /** Rough size of one saved page image (WebP at PAGE_SCALE). */
 const EST_BYTES_PER_PAGE = 120_000;
+/** Rough extra cost per page of the OCR fallback: a scanned page's cells are read one crop at a time. */
+const EST_OCR_SECONDS_PER_PAGE = 6;
 
 /**
  * What a run is about to do, offered before any page is read so it can be declined first: how the file was
@@ -43,8 +45,15 @@ export interface ImportPlan {
   pages: number;                                                   // pages in the file
   read: number;                                                    // pages it will read (fewer on a resumed run)
   seconds: number;                                                 // estimate, for `read`
+  ocrSeconds: number;                                              // extra on top of `seconds` if OCR is chosen
   bytes: number;                                                   // estimate of the page images `read` saves
 }
+
+/**
+ * What the user chose at the plan. `ocr`: retry a text-kind field that reads nothing with OCR of the same box
+ * (slower; the only way to read a scanned copy's text, which has no text layer where its cells sit).
+ */
+export interface ImportChoice { ocr: boolean }
 
 export type ImportReport =
   | { kind: "free" }
@@ -65,12 +74,12 @@ export type ImportReport =
        */
       by: "hash" | "pages";
       /**
-       * Text-kind fields this run tried to read, and those whose reading came back with any text at all. A copy
-       * with `tried > 0` and `read === 0` has no text layer where the book's cells sit (a pure scan): its rows
-       * can't be read, whatever its OCR positions yield. Absent on a resumed run, which may not re-read the pages
-       * that would show the text.
+       * Text-kind fields this run tried to read, those whose reading came back with any text at all, and how many
+       * of those came from the OCR fallback (their text layer was empty). A copy with `tried > 0` and
+       * `read === 0` has no readable text where the book's cells sit. Absent on a resumed run, which may not
+       * re-read the pages that would show the text.
        */
-      text?: { tried: number; read: number };
+      text?: { tried: number; read: number; ocr: number };
       /**
        * available: stored patch entries for this book and edition in the manifest. tried: patches whose key
        * matched a raw reading in this run (a resumed run counts only its own pages). hit: those that verified.
@@ -91,7 +100,7 @@ export interface ImportDeps {
   /** Page image encoder; default: WebP via OffscreenCanvas. */
   encodePage?(img: RGBAImage): Promise<Blob>;
   /** Asked once the file is understood and before the first page is read; throw ImportCancelled to stop. */
-  confirm?(plan: ImportPlan): Promise<void>;
+  confirm?(plan: ImportPlan): Promise<ImportChoice | void>;
 }
 
 /** The run stopped: cancelled, or the books were locked (forgotten) while it ran. */
@@ -115,12 +124,16 @@ export const ALIVE_MS = 10_000;
 
 interface Plan { s: SkelSection; fields: Field[]; last: number }
 
-/** Patch counters, plus how many text-kind fields were attempted and how many read anything. */
-interface Stats { tried: number; hit: number; text: { tried: number; read: number } }
+/** Patch counters, plus how many text-kind fields were attempted, how many read anything and how many by OCR. */
+interface Stats { tried: number; hit: number; text: { tried: number; read: number; ocr: number } }
 
-/** Reads and verifies one field. Empty fields (no hash) are not read; unlocated ones are unverified. */
+/**
+ * Reads and verifies one field. Empty fields (no hash) are not read; unlocated ones are unverified. A text-kind
+ * field that reads nothing is, when `ocrFallback` is set, read again by OCR of the same box and that reading is
+ * checked against the same hash: the proof, not the source, decides whether its row can be verified.
+ */
 async function readField(
-  sid: string, f: Field, ed: string, key: Uint8Array, page: PageReader, stats: Stats, guess = false,
+  sid: string, f: Field, ed: string, key: Uint8Array, page: PageReader, stats: Stats, ocrFallback: boolean, guess = false,
 ): Promise<CellResult> {
   const expected = expectedHash(f, ed);
   if (expected === "") return { text: "", ok: true };
@@ -135,11 +148,21 @@ async function readField(
   const src = cellSource(loc, page);
   if (!src) return guessed();
   const raw = await src.raw();
+  let cell = src.cell;
   if (loc.kind === "text") {
     stats.text.tried++;
     if (raw.trim()) stats.text.read++;
+    else if (ocrFallback && page.image()) {
+      // No text layer under this box (a scan): OCR it and verify that reading like any other.
+      const t = await page.read(loc.box);
+      cell = { ocr: async () => t };
+      if (t.trim()) {
+        stats.text.read++;
+        stats.text.ocr++;
+      }
+    }
   }
-  const r = await verifyCell(src.cell, expected, hashOf, f.h[ed]?.patch, hashOf);
+  const r = await verifyCell(cell, expected, hashOf, f.h[ed]?.patch, hashOf);
   if (r.patch) stats.tried++;
   if (r.patch === "hit") stats.hit++;
   if (!r.ok) {
@@ -169,7 +192,8 @@ const guessable = (pl: { s: SkelSection }, f: Field): boolean => {
 /**
  * Fingerprints the file and, for a known edition, reads every locked field of its book page by page.
  * Each page is rendered once at PAGE_SCALE for its saved image, and once at RENDER_SCALE when it has OCR or
- * dice fields. A section is stored as soon as all its pages are done; progress is saved after each page,
+ * dice fields (or text fields, when the plan chose the OCR fallback). A section is stored as soon as all its
+ * pages are done; progress is saved after each page,
  * so a later run of the same file resumes after the last finished page. Throws ImportCancelled when the
  * signal aborts or the store is forgotten (Lock) during the run.
  */
@@ -232,7 +256,8 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
   const resumeAt = prog && prog.fp === fp ? prog.page : 0;     // pages up to here: sections stored, images saved
   const pending = plans.filter((p) => p.last === 0 || p.last > resumeAt); // a page-less one is (re)stored every run
   const results = new Map<string, Map<string, CellResult>>(pending.map((p) => [p.s.id, new Map()]));
-  const stats: Stats = { tried: 0, hit: 0, text: { tried: 0, read: 0 } };
+  const stats: Stats = { tried: 0, hit: 0, text: { tried: 0, read: 0, ocr: 0 } };
+  let ocrFallback = false;                                      // the plan's choice: OCR text fields that read nothing
   const encode = deps.encodePage ?? webpPage;
 
   check();
@@ -251,11 +276,13 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
     if (deps.confirm) {
       const read = pages.filter((p) => p > resumeAt).length;
       check();
-      await deps.confirm({
+      const choice = await deps.confirm({
         book: slug, edition: ed, by, pages: doc.pages, read,
         seconds: Math.round(read * EST_SECONDS_PER_PAGE), bytes: read * EST_BYTES_PER_PAGE,
+        ocrSeconds: Math.round(read * EST_OCR_SECONDS_PER_PAGE),
       });
       check();
+      ocrFallback = choice?.ocr === true;
     }
     for (const [k, p] of pages.entries()) {
       check();
@@ -269,7 +296,11 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
 
       const todo = pending.flatMap((pl) => pl.fields.filter((f) => f.page === p).map((f) => ({ pl, f })));
       if (todo.length) {
-        const needImage = todo.some(({ f }) => f.loc && f.loc.kind !== "text" && !unlocated(f.loc) && expectedHash(f, ed) !== "");
+        // Text fields need the page image only for the fallback's OCR, so the choice is what makes it render.
+        const needImage = todo.some(({ f }) => {
+          const loc = f.loc;
+          return !!loc && !unlocated(loc) && expectedHash(f, ed) !== "" && (loc.kind !== "text" || ocrFallback);
+        });
         const img = needImage ? await doc.render(p, RENDER_SCALE, rot) : undefined;
         let items: Promise<TextItem[]> | undefined;
         const reader: PageReader = {
@@ -281,7 +312,7 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
         for (const { pl, f } of todo) {
           check();
           alive();
-          results.get(pl.s.id)!.set(f.key, await readField(pl.s.id, f, ed, key, reader, stats, guessable(pl, f)));
+          results.get(pl.s.id)!.set(f.key, await readField(pl.s.id, f, ed, key, reader, stats, ocrFallback, guessable(pl, f)));
         }
       }
 

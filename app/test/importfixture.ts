@@ -72,6 +72,17 @@ function buildManifest(): Manifest {
 }
 export const MANIFEST = buildManifest();
 
+/** The same book as a scan: every located table cell is text-kind, so only the OCR fallback can read it. */
+export const TEXT_CELLS_MANIFEST = {
+  ...MANIFEST,
+  sections: MANIFEST.sections.map((s) => ({
+    ...s,
+    blocks: s.blocks.map((b) => b.type === "table"
+      ? { ...b, cells: b.cells.map((row) => row.map((l) => ({ ...l, kind: "text" as const }))) }
+      : b),
+  })),
+} as Manifest;
+
 /** Planned OCR output by `${page}:${gridIndex}`. */
 const PLAN: Record<string, string> = { "2:55": "The end.", "2:21": "Nothing" };
 OCR1.forEach((row, r) => row.forEach((t, c) => (PLAN[`1:${(r + 1) * 10 + c}`] = t)));

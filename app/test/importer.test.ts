@@ -4,7 +4,7 @@ import * as store from "../src/lock/store";
 import { lockAll } from "../src/content";
 import { ImportCancelled, MAX_PDF_BYTES, MAX_PDF_PAGES, runImport, type ImportPlan } from "../src/lock/importer";
 import { rebuildSection } from "../src/lock/rebuild";
-import { FILE, FP, FREE_FILE, MANIFEST, S1, S2, deps, fakes } from "./importfixture";
+import { FILE, FP, FREE_FILE, MANIFEST, S1, S2, TEXT_CELLS_MANIFEST, deps, fakes } from "./importfixture";
 // ------------------------------------------------------------------------------------------- localStorage
 
 const g = globalThis as { localStorage?: unknown };
@@ -49,7 +49,7 @@ describe("runImport", () => {
   it("imports an unrecognised copy by page count, with every row unverified", async () => {
     const f = fakes();
     const r = await runImport(new Blob([bytes("a different copy of the codex ", 3000)]), deps(f));
-    expect(r).toEqual({ kind: "done", book: "codex", edition: "tablet", rows: 4, verified: 0, unverified: 4, by: "pages", text: { tried: 2, read: 2 }, patches: { available: 1, tried: 0, hit: 0 } });
+    expect(r).toEqual({ kind: "done", book: "codex", edition: "tablet", rows: 4, verified: 0, unverified: 4, by: "pages", text: { tried: 2, read: 2, ocr: 0 }, patches: { available: 1, tried: 0, hit: 0 } });
     const a = (await store.getSections()).find((s) => s.section.id === S1)!;
     // every hashed field, the title included, fails the check: the hashes are keyed to another file's bytes
     expect(a.unverified.sort()).toEqual(["-1:title", "0:0:0", "0:0:1", "0:1:0", "0:1:1", "0:2:0", "0:2:1"]);
@@ -58,12 +58,37 @@ describe("runImport", () => {
     expect((await store.getBooks()).map((x) => [x.slug, x.edition])).toEqual([["codex", "tablet"]]);
   });
 
+  it("falls back to OCR for text that reads nothing, and checks that reading against the hash", async () => {
+    const f = fakes();
+    f.doc.textItems = async () => [];                                  // the copy is a scan: no text layer at all
+    let plan: ImportPlan | undefined;
+    const r = await runImport(FILE, {
+      ...deps(f), manifest: TEXT_CELLS_MANIFEST,
+      confirm: async (p) => { plan = p; return { ocr: true }; },
+    });
+    expect(plan?.book).toBe("codex");
+    // 9 text fields were attempted (a title, seven cells and a heading); OCR read the seven cells.
+    expect(r).toMatchObject({ kind: "done", by: "hash", rows: 4, verified: 2, text: { tried: 9, read: 7, ocr: 7 } });
+    const a = (await store.getSections()).find((s) => s.section.id === S1)!;
+    const t = a.section.blocks[0];
+    expect(t.type === "table" && t.table.rows[0]).toEqual(["Gold", "10"]); // OCR read "1O"; the confusion search verified it
+    expect(t.type === "table" && t.table.rows[1][0]).toBe("Silver");        // and "Si1ver"
+  });
+
+  it("does not OCR a text field that reads nothing unless the fallback was chosen", async () => {
+    const f = fakes();
+    f.doc.textItems = async () => [];
+    const r = await runImport(FILE, { ...deps(f), manifest: TEXT_CELLS_MANIFEST });
+    expect(r).toMatchObject({ kind: "done", text: { tried: 9, read: 0, ocr: 0 } });
+    expect(f.reads).toEqual([2]);                                      // only the book's own OCR field, never page 1's text
+  });
+
   it("offers the plan before reading, with the book, match, pages and estimates", async () => {
     const f = fakes();
     let plan: ImportPlan | undefined;
     const r = await runImport(FILE, { ...deps(f), confirm: async (p) => { plan = p; } });
-    // 2 pages at the rough 3 s and 120 kB per page
-    expect(plan).toEqual({ book: "codex", edition: "tablet", by: "hash", pages: 2, read: 2, seconds: 6, bytes: 240_000 });
+    // 2 pages at the rough 3 s and 120 kB per page, plus a 6 s per page allowance for the OCR fallback
+    expect(plan).toEqual({ book: "codex", edition: "tablet", by: "hash", pages: 2, read: 2, seconds: 6, ocrSeconds: 12, bytes: 240_000 });
     expect(r.kind).toBe("done");
     expect(f.renders.length).toBeGreaterThan(0);
   });
@@ -123,7 +148,7 @@ describe("runImport", () => {
     const phases: string[] = [];
     const r = await runImport(FILE, deps(f, undefined, (p) => phases.push(p.phase)));
     // Table 1: rows 0 (confusion) and 2 (patch) verify, row 1 ("Xyzzy") does not. Table 2: its dice cell is unlocated.
-    expect(r).toEqual({ kind: "done", book: "codex", edition: "tablet", rows: 4, verified: 2, unverified: 2, by: "hash", text: { tried: 2, read: 2 }, patches: { available: 1, tried: 1, hit: 1 } });
+    expect(r).toEqual({ kind: "done", book: "codex", edition: "tablet", rows: 4, verified: 2, unverified: 2, by: "hash", text: { tried: 2, read: 2, ocr: 0 }, patches: { available: 1, tried: 1, hit: 1 } });
     expect(phases).toContain("hash");
     expect(phases).toContain("pages");
     const got = new Map((await store.getSections()).map((s) => [s.section.id, s]));

@@ -7,7 +7,7 @@ import type { FromWorker, ImportPaths, ToWorker } from "../src/lock/import.worke
 import { bookStatus, importPackFile, lockBooks, refreshBookState, renderBooks, replaceRefused, resetRefused, startImport, type WorkerLike } from "../src/ui/books";
 import { bus } from "../src/shell/events";
 import { remapAfterStart } from "../src/library";
-import { FILE, MANIFEST, OLD1, S1, deps, fakes } from "./importfixture";
+import { FILE, MANIFEST, OLD1, S1, TEXT_CELLS_MANIFEST, deps, fakes } from "./importfixture";
 
 const PATHS: ImportPaths = { pdfWorker: "/p.mjs", standardFonts: "/f/", ocrWorker: "/o.js", ocrCore: "/o/", ocrLang: "/o/lang" };
 const fetchJson = async (p: string) =>
@@ -38,7 +38,7 @@ function shown(): string {
 const lastReport = () => (/<p class="books-report" role="status">(.*?)<\/p>/.exec(shown())?.[1] ?? "").replace(/&#39;/g, "'");
 
 /** The Books card plus a way to press its [data-books] buttons (the fake host has no DOM to click). */
-function card(): { html: () => string; press(act: string): void; close(): void } {
+function card(): { html: () => string; press(act: string): void; change(act: string, on: boolean): void; close(): void } {
   const on: Record<string, ((e: unknown) => void)[]> = {};
   const host = {
     innerHTML: "",
@@ -51,6 +51,10 @@ function card(): { html: () => string; press(act: string): void; close(): void }
     press(act) {
       const el = { dataset: { books: act }, closest: (sel: string) => (sel === "[data-books]" ? el : null) } as unknown as HTMLElement;
       for (const fn of on.click ?? []) fn({ target: el });
+    },
+    change(act, checked) {
+      const el = { dataset: { books: act }, checked } as unknown as HTMLInputElement;
+      for (const fn of on.change ?? []) fn({ target: el });
     },
     close,
   };
@@ -132,7 +136,7 @@ describe("Books: finishing an import on the main thread", () => {
     f.doc.textItems = async () => [];                                  // a pure scan: nothing under the text locs
     const copy = new Blob([new TextEncoder().encode("a scan of the codex ".repeat(3000))]);
     const r = (await runImport(copy, deps(f))) as ImportReport;
-    expect(r).toMatchObject({ kind: "done", by: "pages", text: { tried: 2, read: 0 } });
+    expect(r).toMatchObject({ kind: "done", by: "pages", text: { tried: 2, read: 0, ocr: 0 } });
     const w = fakeWorker();
     const done = startImport(copy, { worker: () => w, paths: PATHS });
     w.send({ type: "report", report: r });
@@ -142,6 +146,20 @@ describe("Books: finishing an import on the main thread", () => {
     expect(report).toContain("0 of 4 rows verified.");
     expect(report).not.toContain("need checking");
     expect(report).toContain("Its page images are saved instead");
+  });
+
+  it("reports how much text the OCR fallback made readable", async () => {
+    const f = fakes();
+    f.doc.textItems = async () => [];                                  // a scanned copy: only OCR can read it
+    const r = (await runImport(FILE, { ...deps(f), manifest: TEXT_CELLS_MANIFEST, confirm: async () => ({ ocr: true }) })) as ImportReport;
+    expect(r).toMatchObject({ kind: "done", text: { tried: 9, read: 7, ocr: 7 } });
+    const w = fakeWorker();
+    const done = startImport(FILE, { worker: () => w, paths: PATHS });
+    w.send({ type: "report", report: r });
+    await done;
+    const report = lastReport();
+    expect(report).toContain("Readable: 7 of 9 text fields (7 needed OCR).");
+    expect(report).not.toContain("No readable text");
   });
 
   /** A recognised import, then a refused page-count copy of that book: the state both buttons answer. */
@@ -165,14 +183,22 @@ describe("Books: finishing an import on the main thread", () => {
   it("asks before a long import starts, and starts only on Go", async () => {
     const w = fakeWorker();
     const done = startImport(FILE, { worker: () => w, paths: PATHS });
-    w.send({ type: "plan", plan: { book: "codex", edition: "tablet", by: "hash", pages: 144, read: 144, seconds: 432, bytes: 17_280_000 } });
-    expect(shown()).toContain("Start reading");
-    expect(shown()).toContain("about 7 minutes");
-    expect(shown()).toContain("about 17 MB");
-    expect(shown()).toContain("matched by fingerprint");
+    w.send({ type: "plan", plan: { book: "codex", edition: "tablet", by: "hash", pages: 144, read: 144, seconds: 432, ocrSeconds: 864, bytes: 17_280_000 } });
+    const c = card();
+    expect(c.html()).toContain("Start reading");
+    expect(c.html()).toContain("about 7 minutes");
+    expect(c.html()).toContain("about 17 MB");
+    expect(c.html()).toContain("matched by fingerprint");
+    expect(c.html()).toContain("Also OCR cells with no text layer");
+    expect(c.html()).not.toContain('data-books="ocr" checked');         // offered, off by default: it is slow
+    expect(c.html()).not.toContain("with OCR");                          // so the estimate matches what it will do
+    // Ticking it prices the fallback in (6 s more per page), rather than only warning that it adds time.
+    c.change("ocr", true);
+    expect(c.html()).toContain("about 7 minutes (about 22 minutes with OCR)");
     expect(w.postMessage).not.toHaveBeenCalledWith({ type: "go" });   // nothing is read until asked
     w.send({ type: "report", report: await workerRun() });
     await done;
+    c.close();
     expect(bookStatus("codex")).toContain("2 of 4 rows verified");
   });
 
@@ -186,7 +212,7 @@ describe("Books: finishing an import on the main thread", () => {
       send(m) { w.onmessage?.({ data: m } as MessageEvent<FromWorker>); },
     };
     const done = startImport(FILE, { worker: () => w, paths: PATHS, stallMs: 60 });
-    w.send({ type: "plan", plan: { book: "codex", edition: "tablet", by: "hash", pages: 2, read: 2, seconds: 6, bytes: 240_000 } });
+    w.send({ type: "plan", plan: { book: "codex", edition: "tablet", by: "hash", pages: 2, read: 2, seconds: 6, ocrSeconds: 12, bytes: 240_000 } });
     const c = card();
     expect(c.html()).toContain("Start reading");
 
@@ -196,8 +222,11 @@ describe("Books: finishing an import on the main thread", () => {
     expect(c.html()).not.toContain("stopped responding");
     expect(posted).toEqual(["start"]);                                 // nothing has begun
 
+    c.change("ocr", true);                                             // the choice is the user's
+    expect(c.html()).toContain("about a minute with OCR");               // the allowance is in the estimate, not a caveat
     c.press("go");
     expect(posted).toEqual(["start", "go"]);
+    expect(w.postMessage).toHaveBeenCalledWith({ type: "go", ocr: true });
     expect(c.html()).not.toContain("Start reading");                   // the plan gives way to the progress line
     w.send({ type: "report", report });
     await done;

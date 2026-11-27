@@ -39,7 +39,7 @@ interface Job {
   /** Stops the stall watchdog (and its visibility listener). */
   quiet(): void;
   /** The user confirmed the plan: let the run read, and restart the stall watchdog. */
-  go(): void;
+  go(ocr: boolean): void;
 }
 
 let job: Job | null = null;
@@ -55,6 +55,11 @@ let partial = new Set<string>();
 let refused: { file: Blob; book: string } | null = null;
 /** The plan of the run waiting for its Start reading, if one is. */
 let planned: ImportPlan | null = null;
+/**
+ * The plan's OCR fallback choice: OCR text that reads nothing. Off by default because it is much slower than a
+ * text-layer read, and the estimate offered with the plan covers only the text layer.
+ */
+let planOcr = false;
 const redraws = new Set<() => void>();
 const redraw = () => { for (const fn of [...redraws]) fn(); };
 
@@ -140,11 +145,15 @@ function reportHtml(r: ImportReport): Raw {
   // the copy's text can't support; the page images are all there is.
   const noText = r.by === "pages" && r.text !== undefined && r.text.tried > 0 && r.text.read === 0;
   const need = noText ? "" : r.unverified ? `${n(r.unverified)} need checking` : "all of them verified";
+  // How much of the book's own text the run could read, and how much of that needed the OCR fallback.
+  const readable = r.text && r.text.ocr > 0
+    ? html`<br>Readable: ${n(r.text.read)} of ${n(r.text.tried)} text fields (${n(r.text.ocr)} needed OCR).`
+    : "";
   const warn = r.by !== "pages" ? ""
     : noText
       ? html`<br><strong class="warn nowrap">⚠ No readable text:</strong> this copy matched <em>${nameOf(r.book)}</em> by page count only, and its pages carry no text where the book's cells sit, so no row could be read from it. Its page images are saved instead: compare a table with its page before you trust it.`
       : html`<br><strong class="warn nowrap">⚠ Not hash-verified:</strong> this PDF matched <em>${nameOf(r.book)}</em> by page count only, so none of its rows could be checked against the book. The page images are saved beside the rows: compare a table with its page before you trust it.`;
-  return html`<strong><em>${nameOf(r.book)}</em> unlocked:</strong> ${n(r.verified)} of ${n(r.rows)} rows verified${need ? `; ${need}` : ""}.${warn}`;
+  return html`<strong><em>${nameOf(r.book)}</em> unlocked:</strong> ${n(r.verified)} of ${n(r.rows)} rows verified${need ? `; ${need}` : ""}.${warn}${readable}`;
 }
 
 export function errorHtml(m: Extract<FromWorker, { type: "error" }>): Raw {
@@ -195,6 +204,7 @@ export function startImport(file: Blob, o: { worker?: () => WorkerLike; paths?: 
   hint = null;
   refused = null;
   planned = null;
+  planOcr = false;
   report = "";
   const worker = (o.worker ?? moduleWorker)();
   let settle = () => {};
@@ -219,7 +229,7 @@ export function startImport(file: Blob, o: { worker?: () => WorkerLike; paths?: 
     doc?.removeEventListener("visibilitychange", onVisibility);
   };
   const j: Job = { worker, progress: null, locking: false, finishing: null, settled, since: lockGeneration(), quiet,
-    go: () => { planning = false; watch(); worker.postMessage({ type: "go" }); } };
+    go: (ocr) => { planning = false; watch(); worker.postMessage({ type: "go", ocr }); } };
   job = j;
   let ended = false;
   const end = (h: Raw | string) => {
@@ -374,15 +384,22 @@ function statusHtml(slug: string): Raw {
   return html`${s.slice(0, at)}<span class="nowrap">${keep}</span>${s.slice(at + keep.length)}`;
 }
 
+/** An estimate in seconds, said the way a person would: whole minutes, or "about a minute" for a short one. */
+function minutesText(seconds: number): string {
+  return seconds < 90 ? "about a minute" : `about ${n(Math.round(seconds / 60))} minutes`;
+}
+
 /** The estimate offered before a run starts: what it will read, how it was recognised, and roughly what it costs. */
 function planHtml(p: ImportPlan): Raw {
-  const mins = p.seconds < 90 ? "about a minute" : `about ${n(Math.round(p.seconds / 60))} minutes`;
+  const base = minutesText(p.seconds);
+  const withOcr = minutesText(p.seconds + p.ocrSeconds);
+  const mins = !planOcr ? base : withOcr === base ? `${base} with OCR` : `${base} (${withOcr} with OCR)`;
   const mb = Math.round(p.bytes / 1_000_000);
   const space = mb < 1 ? "under 1 MB" : `about ${n(mb)} MB`;
   const match = p.by === "hash"
     ? "matched by fingerprint, so its rows can be verified"
     : "matched by page count only, so its rows will be saved unverified";
-  return html`<div class="books-plan" role="status"><p><strong>Read <em>${nameOf(p.book)}</em> (${p.edition} edition)?</strong></p><p class="muted">${n(p.read)} of ${n(p.pages)} pages \u00b7 ${match} \u00b7 ${mins} \u00b7 ${space} on this device.</p><div class="step-actions">${button("Start reading", { icon: "key-round", variant: "primary", attrs: html`data-books="go"` })}${button("Cancel", { icon: "x", variant: "ghost", attrs: html`data-books="cancel"` })}</div></div>`;
+  return html`<div class="books-plan" role="status"><p><strong>Read <em>${nameOf(p.book)}</em> (${p.edition} edition)?</strong></p><p class="muted">${n(p.read)} of ${n(p.pages)} pages \u00b7 ${match} \u00b7 ${mins} \u00b7 ${space} on this device.</p><p class="muted"><label><input type="checkbox" data-books="ocr"${planOcr ? " checked" : ""}> Also OCR cells with no text layer (much slower; needed for a scanned copy)</label></p><div class="step-actions">${button("Start reading", { icon: "key-round", variant: "primary", attrs: html`data-books="go"` })}${button("Cancel", { icon: "x", variant: "ghost", attrs: html`data-books="cancel"` })}</div></div>`;
 }
 
 function progressHtml(p: ImportProgress | null): Raw {
@@ -570,7 +587,7 @@ export function renderBooks(host: HTMLElement): () => void {
     const act = b.dataset.books;
     if (act === "pick") host.querySelector<HTMLInputElement>('[data-books="file"]')?.click();
     else if (act === "cancel") cancel();
-    else if (act === "go") { planned = null; redraw(); job?.go(); }
+    else if (act === "go") { planned = null; redraw(); job?.go(planOcr); }
     else if (act === "lock") void lockBooks();
     else if (act === "replace") void replaceRefused().then((f) => { if (f) void startImport(f); }).catch(() => { report = REPLACE_FAILED; redraw(); });
     else if (act === "reset") void resetRefused().then(() => void redraw()).catch(() => { report = RESET_FAILED; redraw(); });
@@ -578,6 +595,11 @@ export function renderBooks(host: HTMLElement): () => void {
   };
   const onChange = (e: Event) => {
     const el = e.target as HTMLInputElement;
+    if (el.dataset.books === "ocr") {
+      planOcr = el.checked;
+      redraw();                                                    // the estimate says what it leaves out
+      return;
+    }
     if (el.dataset.claude === "scope") {
       const slug = el.closest<HTMLElement>("[data-claude-book]")?.dataset.claudeBook;
       if (slug) scopes.set(slug, el.value === "all" ? "all" : "unverified");
