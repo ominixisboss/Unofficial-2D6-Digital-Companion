@@ -384,22 +384,17 @@ function statusHtml(slug: string): Raw {
   return html`${s.slice(0, at)}<span class="nowrap">${keep}</span>${s.slice(at + keep.length)}`;
 }
 
-/** An estimate in seconds, said the way a person would: whole minutes, or "about a minute" for a short one. */
-function minutesText(seconds: number): string {
-  return seconds < 90 ? "about a minute" : `about ${n(Math.round(seconds / 60))} minutes`;
-}
-
 /** The estimate offered before a run starts: what it will read, how it was recognised, and roughly what it costs. */
 function planHtml(p: ImportPlan): Raw {
-  const base = minutesText(p.seconds);
-  const withOcr = minutesText(p.seconds + p.ocrSeconds);
-  const mins = !planOcr ? base : withOcr === base ? `${base} with OCR` : `${base} (${withOcr} with OCR)`;
+  const secs = p.seconds + (planOcr ? p.ocrSeconds : 0);             // the OCR allowance is only paid if chosen
+  const mins = secs < 90 ? "about a minute" : `about ${n(Math.round(secs / 60))} minutes`;
+  const time = planOcr ? `up to ${mins} with OCR` : mins;            // every text cell may need OCR: an upper bound
   const mb = Math.round(p.bytes / 1_000_000);
   const space = mb < 1 ? "under 1 MB" : `about ${n(mb)} MB`;
   const match = p.by === "hash"
     ? "matched by fingerprint, so its rows can be verified"
     : "matched by page count only, so its rows will be saved unverified";
-  return html`<div class="books-plan" role="status"><p><strong>Read <em>${nameOf(p.book)}</em> (${p.edition} edition)?</strong></p><p class="muted">${n(p.read)} of ${n(p.pages)} pages \u00b7 ${match} \u00b7 ${mins} \u00b7 ${space} on this device.</p><p class="muted"><label><input type="checkbox" data-books="ocr"${planOcr ? " checked" : ""}> Also OCR cells with no text layer (much slower; needed for a scanned copy)</label></p><div class="step-actions">${button("Start reading", { icon: "key-round", variant: "primary", attrs: html`data-books="go"` })}${button("Cancel", { icon: "x", variant: "ghost", attrs: html`data-books="cancel"` })}</div></div>`;
+  return html`<div class="books-plan" role="status"><p><strong>Read <em>${nameOf(p.book)}</em> (${p.edition} edition)?</strong></p><p class="muted">${n(p.read)} of ${n(p.pages)} pages \u00b7 ${match} \u00b7 ${time} \u00b7 ${space} on this device.</p><p class="muted"><label><input type="checkbox" data-books="ocr"${planOcr ? " checked" : ""}> Also OCR cells with no text layer (much slower; needed for a scanned copy)</label></p><div class="step-actions">${button("Start reading", { icon: "key-round", variant: "primary", attrs: html`data-books="go"` })}${button("Cancel", { icon: "x", variant: "ghost", attrs: html`data-books="cancel"` })}</div></div>`;
 }
 
 function progressHtml(p: ImportProgress | null): Raw {

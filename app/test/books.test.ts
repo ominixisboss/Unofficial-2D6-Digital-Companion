@@ -192,9 +192,9 @@ describe("Books: finishing an import on the main thread", () => {
     expect(c.html()).toContain("Also OCR cells with no text layer");
     expect(c.html()).not.toContain('data-books="ocr" checked');         // offered, off by default: it is slow
     expect(c.html()).not.toContain("with OCR");                          // so the estimate matches what it will do
-    // Ticking it prices the fallback in (6 s more per page), rather than only warning that it adds time.
+    // Ticking it prices the fallback in (an upper bound from the text cells), rather than only warning that it adds time.
     c.change("ocr", true);
-    expect(c.html()).toContain("about 7 minutes (about 22 minutes with OCR)");
+    expect(c.html()).toContain("up to about 22 minutes with OCR");        // one figure: the most the choice can cost
     expect(w.postMessage).not.toHaveBeenCalledWith({ type: "go" });   // nothing is read until asked
     w.send({ type: "report", report: await workerRun() });
     await done;
@@ -223,7 +223,7 @@ describe("Books: finishing an import on the main thread", () => {
     expect(posted).toEqual(["start"]);                                 // nothing has begun
 
     c.change("ocr", true);                                             // the choice is the user's
-    expect(c.html()).toContain("about a minute with OCR");               // the allowance is in the estimate, not a caveat
+    expect(c.html()).toContain("up to about a minute with OCR");         // the upper bound is in the estimate, not a caveat
     c.press("go");
     expect(posted).toEqual(["start", "go"]);
     expect(w.postMessage).toHaveBeenCalledWith({ type: "go", ocr: true });

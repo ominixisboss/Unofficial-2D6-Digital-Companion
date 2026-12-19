@@ -87,8 +87,9 @@ describe("runImport", () => {
     const f = fakes();
     let plan: ImportPlan | undefined;
     const r = await runImport(FILE, { ...deps(f), confirm: async (p) => { plan = p; } });
-    // 2 pages at the rough 3 s and 120 kB per page, plus a 6 s per page allowance for the OCR fallback
-    expect(plan).toEqual({ book: "codex", edition: "tablet", by: "hash", pages: 2, read: 2, seconds: 6, ocrSeconds: 12, bytes: 240_000 });
+    // 2 pages at the rough 3 s and 120 kB per page, plus an upper-bound OCR allowance for the 2 text cells
+    // (the title and the heading) at 1.5 s each
+    expect(plan).toEqual({ book: "codex", edition: "tablet", by: "hash", pages: 2, read: 2, seconds: 6, ocrSeconds: 3, bytes: 240_000 });
     expect(r.kind).toBe("done");
     expect(f.renders.length).toBeGreaterThan(0);
   });
@@ -174,7 +175,8 @@ describe("runImport", () => {
     const f2 = fakes();
     let plan: ImportPlan | undefined;
     const r = await runImport(FILE, { ...deps(f2), confirm: async (p) => { plan = p; } });
-    expect(plan).toMatchObject({ pages: 2, read: 1, seconds: 3, bytes: 120_000 }); // only the page it has left to read
+    // only the page it has left to read, with its one text cell (the heading)
+    expect(plan).toMatchObject({ pages: 2, read: 1, seconds: 3, ocrSeconds: 2, bytes: 120_000 });
     expect(f2.reads.length).toBeGreaterThan(0);
     expect(f2.reads.every((p) => p === 2)).toBe(true);
     expect(r).toMatchObject({ kind: "done", rows: 4, verified: 2, unverified: 2 });

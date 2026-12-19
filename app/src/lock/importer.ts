@@ -32,8 +32,11 @@ export const MAX_PDF_PAGES = 600;
 const EST_SECONDS_PER_PAGE = 3;
 /** Rough size of one saved page image (WebP at PAGE_SCALE). */
 const EST_BYTES_PER_PAGE = 120_000;
-/** Rough extra cost per page of the OCR fallback: a scanned page's cells are read one crop at a time. */
-const EST_OCR_SECONDS_PER_PAGE = 6;
+/**
+ * Rough extra cost per text-kind cell of the OCR fallback, one OCR crop each. Upper bound: it assumes every such
+ * cell has no usable text layer (true of a scan; a partial text layer needs less).
+ */
+const EST_OCR_SECONDS_PER_CELL = 1.5;
 
 /**
  * What a run is about to do, offered before any page is read so it can be declined first: how the file was
@@ -45,7 +48,7 @@ export interface ImportPlan {
   pages: number;                                                   // pages in the file
   read: number;                                                    // pages it will read (fewer on a resumed run)
   seconds: number;                                                 // estimate, for `read`
-  ocrSeconds: number;                                              // extra on top of `seconds` if OCR is chosen
+  ocrSeconds: number;                                              // upper-bound extra on top of `seconds` if OCR is chosen
   bytes: number;                                                   // estimate of the page images `read` saves
 }
 
@@ -275,11 +278,14 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
     const pages = [...new Set(plans.flatMap((p) => sectionPages(p.s, p.fields)))].sort((a, b) => a - b);
     if (deps.confirm) {
       const read = pages.filter((p) => p > resumeAt).length;
+      // Every readied text-kind field could have no text layer on its page (a scan), so all of them are priced.
+      const ocrCells = plans.reduce((sum, pl) => sum + pl.fields.filter((f) =>
+        f.page > resumeAt && expectedHash(f, ed) !== "" && !!f.loc && !unlocated(f.loc) && f.loc.kind === "text").length, 0);
       check();
       const choice = await deps.confirm({
         book: slug, edition: ed, by, pages: doc.pages, read,
         seconds: Math.round(read * EST_SECONDS_PER_PAGE), bytes: read * EST_BYTES_PER_PAGE,
-        ocrSeconds: Math.round(read * EST_OCR_SECONDS_PER_PAGE),
+        ocrSeconds: Math.round(ocrCells * EST_OCR_SECONDS_PER_CELL),
       });
       check();
       ocrFallback = choice?.ocr === true;
