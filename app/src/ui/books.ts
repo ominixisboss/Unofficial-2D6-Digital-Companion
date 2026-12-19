@@ -55,10 +55,7 @@ let partial = new Set<string>();
 let refused: { file: Blob; book: string } | null = null;
 /** The plan of the run waiting for its Start reading, if one is. */
 let planned: ImportPlan | null = null;
-/**
- * The plan's OCR fallback choice: OCR text that reads nothing. Off by default because it is much slower than a
- * text-layer read, and the estimate offered with the plan covers only the text layer.
- */
+/** The plan's OCR fallback choice: OCR text that reads nothing. Off by default because it is much slower. */
 let planOcr = false;
 const redraws = new Set<() => void>();
 const redraw = () => { for (const fn of [...redraws]) fn(); };
@@ -592,7 +589,7 @@ export function renderBooks(host: HTMLElement): () => void {
     const el = e.target as HTMLInputElement;
     if (el.dataset.books === "ocr") {
       planOcr = el.checked;
-      redraw();                                                    // the estimate says what it leaves out
+      redraw();                                                    // the estimate prices the choice in
       return;
     }
     if (el.dataset.claude === "scope") {

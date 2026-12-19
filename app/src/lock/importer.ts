@@ -185,6 +185,9 @@ async function readField(
   return { text: r.text, ok: r.ok };
 }
 
+/** A field the run could read: it has a hash to check and a box on the page. */
+const placed = (f: Field, ed: string): boolean => expectedHash(f, ed) !== "" && !!f.loc && !unlocated(f.loc);
+
 /** Two-column tables (creature cards) get the closed-set guess for cells that can't be read. */
 const guessable = (pl: { s: SkelSection }, f: Field): boolean => {
   if (f.block < 0 || (f.field !== "cell" && f.field !== "col")) return false;
@@ -278,9 +281,9 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
     const pages = [...new Set(plans.flatMap((p) => sectionPages(p.s, p.fields)))].sort((a, b) => a - b);
     if (deps.confirm) {
       const read = pages.filter((p) => p > resumeAt).length;
-      // Every readied text-kind field could have no text layer on its page (a scan), so all of them are priced.
+      // Every text-kind field still to read could lack a text layer (a scan), so each is priced as an OCR cell.
       const ocrCells = plans.reduce((sum, pl) => sum + pl.fields.filter((f) =>
-        f.page > resumeAt && expectedHash(f, ed) !== "" && !!f.loc && !unlocated(f.loc) && f.loc.kind === "text").length, 0);
+        f.page > resumeAt && placed(f, ed) && f.loc!.kind === "text").length, 0);
       check();
       const choice = await deps.confirm({
         book: slug, edition: ed, by, pages: doc.pages, read,
@@ -303,10 +306,7 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
       const todo = pending.flatMap((pl) => pl.fields.filter((f) => f.page === p).map((f) => ({ pl, f })));
       if (todo.length) {
         // Text fields need the page image only for the fallback's OCR, so the choice is what makes it render.
-        const needImage = todo.some(({ f }) => {
-          const loc = f.loc;
-          return !!loc && !unlocated(loc) && expectedHash(f, ed) !== "" && (loc.kind !== "text" || ocrFallback);
-        });
+        const needImage = todo.some(({ f }) => placed(f, ed) && (f.loc!.kind !== "text" || ocrFallback));
         const img = needImage ? await doc.render(p, RENDER_SCALE, rot) : undefined;
         let items: Promise<TextItem[]> | undefined;
         const reader: PageReader = {
