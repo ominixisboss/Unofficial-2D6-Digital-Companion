@@ -2,7 +2,7 @@
 // Worker), progress with Cancel, the report, and Lock / forget my books.
 import { settingsSection } from "./settingsnav";
 import { LockedDuringImport, addUnlocked, bookInfo, bookName, forgetBook, hasFreeEdition, devOpen, lockAll, lockGeneration, manifest, onContentChange, storeAvailable, unlockedRows } from "../content";
-import type { ImportPlan, ImportProgress, ImportReport } from "../lock/importer";
+import type { ImportPlan, ImportProgress, ImportReport, ImportTarget } from "../lock/importer";
 import { remapLegacy } from "../lock/legacy";
 import type { FromWorker, ImportPaths, ToWorker } from "../lock/import.worker";
 import { rowCounts } from "../lock/rebuild";
@@ -40,6 +40,12 @@ interface Job {
   quiet(): void;
   /** The user confirmed the plan: let the run read, and restart the stall watchdog. */
   go(ocr: boolean): void;
+  /** The user chose the book and edition for an unrecognised PDF: let the run continue. */
+  pick(book: string, edition: string): void;
+  /** The user declined to choose a book for an unrecognised PDF: stop with nothing read. */
+  unpick(): void;
+  /** The plan's "Change book": ask which book this PDF should be read as. */
+  change(): void;
 }
 
 let job: Job | null = null;
@@ -51,10 +57,12 @@ let hint: string | null = null;
 let editions = new Map<string, { ed: string; byHash: boolean }>();
 /** Books with a stored resume point but no BookRecord: a run stopped part-way. */
 let partial = new Set<string>();
-/** The refused page-count copy and the book it would replace, until the user decides. */
-let refused: { file: Blob; book: string } | null = null;
+/** The refused non-fingerprint copy, the book it would replace and that edition, until the user decides. */
+let refused: { file: Blob; book: string; edition: string } | null = null;
 /** The plan of the run waiting for its Start reading, if one is. */
 let planned: ImportPlan | null = null;
+/** The page count of a PDF waiting for the user to choose its book, if one is. */
+let picking: number | null = null;
 /** The plan's OCR fallback choice: OCR text that reads nothing. Off by default because it is much slower. */
 let planOcr = false;
 const redraws = new Set<() => void>();
@@ -128,7 +136,7 @@ const nameOf = (slug: string) => bookName(slug);
 function reportHtml(r: ImportReport): Raw {
   if (r.kind === "free") return html`That's the free version of the book. Its tables are already included, so there is nothing to unlock.`;
   if (r.kind === "unknown")
-    return html`That PDF isn't a supported edition${r.pages ? html` (it has ${n(r.pages)} pages)` : ""}. Nothing was read from it.`;
+    return html`That PDF${r.pages ? html` (${n(r.pages)} pages)` : ""} wasn't matched to a book and no book was chosen, so nothing was read from it.`;
   if (r.kind === "short")
     return html`That PDF has ${n(r.pages)} pages, but <em>${nameOf(r.book)}</em>'s tables need ${n(r.needed)}. Nothing was read from it.`;
   if (r.kind === "refused")
@@ -137,19 +145,23 @@ function reportHtml(r: ImportReport): Raw {
     return html`That file is too big to read here (${n(Math.round(r.bytes / 1_000_000))} MB; the limit is ${n(Math.round(r.max / 1_000_000))} MB). Nothing was read from it.`;
   if (r.kind === "too-many-pages")
     return html`That PDF has ${n(r.pages)} pages; the importer reads at most ${n(r.max)}. Nothing was read from it.`;
-  // A page-count copy of a book printed as scans: not one of its text-kind fields read anything (whatever text
-  // it holds was OCR'd), so there are no rows to check. Saying "312 need checking" would promise a comparison
-  // the copy's text can't support; the page images are all there is.
-  const noText = r.by === "pages" && r.text !== undefined && r.text.tried > 0 && r.text.read === 0;
+  // A copy that is not the edition's own file, of a book printed as scans: not one of its text-kind fields read
+  // anything (whatever text it holds was OCR'd), so there are no rows to check. Saying "312 need checking" would
+  // promise a comparison the copy's text can't support; the page images are all there is.
+  const noText = r.by !== "hash" && r.text !== undefined && r.text.tried > 0 && r.text.read === 0;
   const need = noText ? "" : r.unverified ? `${n(r.unverified)} need checking` : "all of them verified";
   // How much of the book's own text the run could read, and how much of that needed the OCR fallback.
   const readable = r.text && r.text.ocr > 0
     ? html`<br>Readable: ${n(r.text.read)} of ${n(r.text.tried)} text fields (${n(r.text.ocr)} needed OCR).`
     : "";
-  const warn = r.by !== "pages" ? ""
-    : noText
-      ? html`<br><strong class="warn nowrap">⚠ No readable text:</strong> this copy matched <em>${nameOf(r.book)}</em> by page count only, and its pages carry no text where the book's cells sit, so no row could be read from it. Its page images are saved instead: compare a table with its page before you trust it.`
-      : html`<br><strong class="warn nowrap">⚠ Not hash-verified:</strong> this PDF matched <em>${nameOf(r.book)}</em> by page count only, so none of its rows could be checked against the book. The page images are saved beside the rows: compare a table with its page before you trust it.`;
+  const warn = r.by === "hash" ? ""
+    : r.by === "pages"
+      ? noText
+        ? html`<br><strong class="warn nowrap">⚠ No readable text:</strong> this copy matched <em>${nameOf(r.book)}</em> by page count only, and its pages carry no text where the book's cells sit, so no row could be read from it. Its page images are saved instead: compare a table with its page before you trust it.`
+        : html`<br><strong class="warn nowrap">⚠ Not hash-verified:</strong> this PDF matched <em>${nameOf(r.book)}</em> by page count only, so none of its rows could be checked against the book. The page images are saved beside the rows: compare a table with its page before you trust it.`
+      : noText
+        ? html`<br><strong class="warn nowrap">⚠ No readable text:</strong> this copy was imported as <em>${nameOf(r.book)}</em> because you chose it, and its pages carry no text where the book's cells sit, so no row could be read from it. Its page images are saved instead: compare a table with its page before you trust it.`
+        : html`<br><strong class="warn nowrap">⚠ Not hash-verified:</strong> this copy was imported as <em>${nameOf(r.book)}</em> because you chose it, so none of its rows could be checked against the book. The page images are saved beside the rows: compare a table with its page before you trust it.`;
   return html`<strong><em>${nameOf(r.book)}</em> unlocked:</strong> ${n(r.verified)} of ${n(r.rows)} rows verified${need ? `; ${need}` : ""}.${warn}${readable}`;
 }
 
@@ -195,12 +207,13 @@ export const STALL_MS = 120_000;
 export const STALLED = "The import stopped responding.";
 
 /** Starts an import of `file` in the module Worker. Resolves when the run has ended and its report is set. */
-export function startImport(file: Blob, o: { worker?: () => WorkerLike; paths?: ImportPaths; stallMs?: number } = {}): Promise<void> {
+export function startImport(file: Blob, o: { worker?: () => WorkerLike; paths?: ImportPaths; stallMs?: number; target?: ImportTarget } = {}): Promise<void> {
   if (job) return job.settled;
   if (!manifest().books.some((b) => !b.free && bookInfo(b.slug).unlocked)) void persist(); // the first unlock
   hint = null;
   refused = null;
   planned = null;
+  picking = null;
   planOcr = false;
   report = "";
   const worker = (o.worker ?? moduleWorker)();
@@ -226,13 +239,17 @@ export function startImport(file: Blob, o: { worker?: () => WorkerLike; paths?: 
     doc?.removeEventListener("visibilitychange", onVisibility);
   };
   const j: Job = { worker, progress: null, locking: false, finishing: null, settled, since: lockGeneration(), quiet,
-    go: (ocr) => { planning = false; watch(); worker.postMessage({ type: "go", ocr }); } };
+    go: (ocr) => { planning = false; watch(); worker.postMessage({ type: "go", ocr }); },
+    pick: (book, edition) => { planning = false; picking = null; watch(); redraw(); worker.postMessage({ type: "pick", book, edition }); },
+    unpick: () => { planning = false; picking = null; watch(); redraw(); worker.postMessage({ type: "unpick" }); },
+    change: () => { worker.postMessage({ type: "change" }); } };
   job = j;
   let ended = false;
   const end = (h: Raw | string) => {
     if (ended) return;
     ended = true;
     planned = null;
+    picking = null;
     quiet();
     if (!j.locking) report = h;
     void refreshBookState(); // a stall or a Worker error leaves pages in the store too: show "partly read", not "locked"
@@ -247,8 +264,15 @@ export function startImport(file: Blob, o: { worker?: () => WorkerLike; paths?: 
     const m = e.data as FromWorker | null | undefined;
     if (!m || typeof m !== "object") return;
     if (m.type === "alive") watch();
-    else if (m.type === "plan") {
+    else if (m.type === "choose") {
+      planning = true;                                             // a user choosing a book is not a stalled run
+      planned = null;
+      picking = m.pages;
+      watch();
+      redraw();
+    } else if (m.type === "plan") {
       planning = true;                                             // a user deciding is not a stalled run
+      picking = null;
       planned = m.plan;
       watch();
       redraw();
@@ -258,7 +282,7 @@ export function startImport(file: Blob, o: { worker?: () => WorkerLike; paths?: 
       redraw();
     } else if (m.type === "report") {
       quiet();                                                     // the Worker is done; the rest is ours
-      refused = m.report.kind === "refused" ? { file, book: m.report.book } : null;
+      refused = m.report.kind === "refused" ? { file, book: m.report.book, edition: m.report.edition } : null;
       j.finishing = finish(m.report, j).then(
         () => end(reportHtml(m.report)),
         (err) => end(err instanceof StoreError && err.kind === "quota" ? "This device is out of storage space for the book." : "The book could not be saved on this device."),
@@ -271,7 +295,10 @@ export function startImport(file: Blob, o: { worker?: () => WorkerLike; paths?: 
   worker.onerror = () => end(j.progress ? `The import stopped unexpectedly in ${here()}. Pick the PDF again to carry on from where it stopped.` : `The import could not start in ${here()}.`);
   worker.onmessageerror = () => end(`The import stopped: ${here()} could not pass the reader's messages.`);
   watch();
-  worker.postMessage({ type: "start", file, manifest: manifest(), paths: o.paths ?? pagePaths(), game: gameId() });
+  worker.postMessage({
+    type: "start", file, manifest: manifest(), paths: o.paths ?? pagePaths(), game: gameId(),
+    ...(o.target ? { target: o.target } : {}),
+  });
   redraw();
   return settled;
 }
@@ -288,7 +315,7 @@ export const RESET_FAILED = "Couldn't reset the book: storage isn't available. N
 const waitPacks = async (): Promise<void> => { while (packRuns.size) await Promise.allSettled([...packRuns]); };
 
 /**
- * The answer to a refused page-count copy: forget that one book (text, page images, resume point) and leave
+ * The answer to a refused non-fingerprint copy: forget that one book (text, page images, resume point) and leave
  * every other book unlocked. "replace" then reads the refused copy instead; "reset" leaves the book locked.
  * Resolves with the file to import, or null when declined or when there is nothing to read.
  */
@@ -348,6 +375,8 @@ export async function lockBooks(ask: (q: string) => boolean = (q) => confirm(q))
     leftAsIs = [];
     claudeNote = "";
     refused = null;
+    planned = null;
+    picking = null;
     redraw();
   }
   report = "Books locked. Their saved text and page images were deleted from this device.";
@@ -367,9 +396,9 @@ export function bookStatus(slug: string): string {
   const info = editions.get(slug);
   if (!info) return part;
   const { rows, verified } = rowCounts(sections, info.ed, unlockedRows);
-  // A copy that matched by page count only: its rows can never be checked against the shipped hashes.
-  const byPages = info.byHash ? "" : " · ⚠ not hash-verified (the PDF matched by page count only)";
-  return `${part} · ${n(verified)} of ${n(rows)} rows verified${byPages}`;
+  // A copy that is not the edition's own file (page-count match or chosen by the user): no row can be verified.
+  const notHash = info.byHash ? "" : " · ⚠ not hash-verified (not a recognised edition file)";
+  return `${part} · ${n(verified)} of ${n(rows)} rows verified${notHash}`;
 }
 
 /** The status line, with "not hash-verified" held on one line (its hyphen is a break opportunity at narrow widths). */
@@ -390,8 +419,19 @@ function planHtml(p: ImportPlan): Raw {
   const space = mb < 1 ? "under 1 MB" : `about ${n(mb)} MB`;
   const match = p.by === "hash"
     ? "matched by fingerprint, so its rows can be verified"
-    : "matched by page count only, so its rows will be saved unverified";
-  return html`<div class="books-plan" role="status"><p><strong>Read <em>${nameOf(p.book)}</em> (${p.edition} edition)?</strong></p><p class="muted">${n(p.read)} of ${n(p.pages)} pages \u00b7 ${match} \u00b7 ${time} \u00b7 ${space} on this device.</p><p class="muted"><label><input type="checkbox" data-books="ocr"${planOcr ? " checked" : ""}> Also OCR cells with no text layer (much slower; needed for a scanned copy)</label></p><div class="step-actions">${button("Start reading", { icon: "key-round", variant: "primary", attrs: html`data-books="go"` })}${button("Cancel", { icon: "x", variant: "ghost", attrs: html`data-books="cancel"` })}</div></div>`;
+    : p.by === "pages"
+      ? "matched by page count only, so its rows will be saved unverified"
+      : "chosen by you, so its rows will be saved unverified";
+  const change = p.by === "hash" ? "" : button("Change book", { icon: "book-open", variant: "ghost", attrs: html`data-books="change"` });
+  return html`<div class="books-plan" role="status"><p><strong>Read <em>${nameOf(p.book)}</em> (${p.edition} edition)?</strong></p><p class="muted">${n(p.read)} of ${n(p.pages)} pages \u00b7 ${match} \u00b7 ${time} \u00b7 ${space} on this device.</p><p class="muted"><label><input type="checkbox" data-books="ocr"${planOcr ? " checked" : ""}> Also OCR cells with no text layer (much slower; needed for a scanned copy)</label></p><div class="step-actions">${button("Start reading", { icon: "key-round", variant: "primary", attrs: html`data-books="go"` })}${change}${button("Cancel", { icon: "x", variant: "ghost", attrs: html`data-books="cancel"` })}</div></div>`;
+}
+
+/** The chooser offered when the PDF matched no single known edition: the user picks the book (its rows are saved unverified). */
+function pickHtml(): Raw | "" {
+  if (picking === null) return "";
+  const options = manifest().books.filter((b) => !b.free).flatMap((b) => b.editions.map((e) =>
+    html`<li>${button(`${nameOf(b.slug)} — ${e.id} edition (${n(e.pages)} pages)`, { icon: "key-round", variant: "ghost", size: "sm", attrs: html`data-books="choose" data-book="${b.slug}" data-edition="${e.id}"` })}</li>`));
+  return html`<div class="books-plan" role="status"><p><strong>Pick the book for this PDF?</strong></p><p class="muted">It has ${n(picking)} pages. Pick the book and edition to read it as. Its rows will be saved unverified: compare them with the page images.</p><ul class="books-choose">${options}</ul><div class="step-actions">${button("Cancel", { icon: "x", variant: "ghost", attrs: html`data-books="unpick"` })}</div></div>`;
 }
 
 function progressHtml(p: ImportProgress | null): Raw {
@@ -418,8 +458,8 @@ let pending: { book: string; edition: string; key: Uint8Array; items: PackItem[]
 let importFor: string | null = null;
 
 const NEEDS_UNLOCK = "Unlock this book from its PDF first";
-const BY_PAGES = "That book's PDF matched by page count only, so its rows can't be checked against the book. Compare them with the saved page images instead.";
-/** False for a book whose PDF matched an edition by page count only: its text can never be confirmed. */
+const BY_PAGES = "That book's PDF is not the recognised edition file, so its rows can't be checked against the book. Compare them with the saved page images instead.";
+/** False for a book whose PDF is not the edition's own file (matched by page count or chosen by the user): its text can never be confirmed. */
 const byHash = (slug: string): boolean => editions.get(slug)?.byHash !== false;
 const MAX_PACK_BYTES = 40_000_000;
 
@@ -514,10 +554,10 @@ function claudeHtml(): Raw {
   const books = manifest().books.filter((b) => !b.free);
   const rows = html`${books.map((b) => {
     const slug = b.slug;
-    // The hashes are keyed to the edition's own bytes, so a copy that matched by page count can never confirm
-    // text: a checked pack would come back mismatched row for row. Point at the saved page images instead.
+    // The hashes are keyed to the edition's own bytes, so a copy that is not the edition's own file can never
+    // confirm text: a checked pack would come back mismatched row for row. Point at the saved page images instead.
     if (!byHash(slug))
-      return html`<p class="muted set-note" data-claude-book="${slug}"><em>${bookName(slug)}</em>: its PDF matched by page count only, so no row can be checked against the book. Compare each unverified row with its page image instead.</p>`;
+      return html`<p class="muted set-note" data-claude-book="${slug}"><em>${bookName(slug)}</em>: its PDF is not the recognised edition file, so no row can be checked against the book. Compare each unverified row with its page image instead.</p>`;
     return html`<div class="step-actions" data-claude-book="${slug}"><span><em>${bookName(b.slug)}</em></span><label class="muted">Rows <select data-claude="scope" aria-label="Rows to export for ${b.name}"><option value="unverified"${scopes.get(b.slug) !== "all" ? " selected" : ""}>Unverified</option><option value="all"${scopes.get(b.slug) === "all" ? " selected" : ""}>All</option></select></label>${button("Export rows to check", { icon: "download", variant: "ghost", size: "sm", attrs: html`data-claude="export" data-book="${slug}"` })}${button("Import checked rows", { icon: "upload", variant: "ghost", size: "sm", attrs: html`data-claude="import" data-book="${slug}"` })}</div>`;
   })}`;
   const list = pending?.items.length
@@ -566,7 +606,7 @@ export function renderBooks(host: HTMLElement): () => void {
     // the Codex is two entries: "Codex Free" (built in, shown until the full book is unlocked) and "Codex Full"
     const freeRows = books.filter((b) => hasFreeEdition(b.slug) && !bookInfo(b.slug).unlocked).map((b) => html`<li data-book="${b.slug}-free"><strong>Codex Free</strong> <span class="muted">Free · included</span></li>`);
     setHTML(host, html`${supportNoteBody()}<ul class="book-status">${freeRows}${books.map((b) =>
-        html`<li data-book="${b.slug}"${asked?.slug === b.slug ? html` class="is-asked"` : ""}><strong>${bookName(b.slug)}</strong> <span class="muted">${statusHtml(b.slug)}${toolsOfBook(b.slug).length ? ` · adds ${toolsOfBook(b.slug).join(", ")}` : ""}</span></li>`)}</ul>${(asked ? html`<p class="books-hint">🔒 Open your <em>${bookName(asked.slug)}</em> PDF to unlock</p>` : "")}<input type="file" accept=".pdf,application/pdf" data-books="file" hidden><div class="step-actions">${button("Unlock a book…", { icon: "key-round", variant: "primary", attrs: html`data-books="pick"${job || !canStore ? " disabled" : ""}` })}${button("Lock / forget my books", { icon: "trash", variant: "danger", attrs: html`data-books="lock"` })}${devUnlockButton(canStore)}</div>${(planned ? planHtml(planned) : "")}${(job && !planned ? html`<div class="books-progress" role="status">${progressHtml(job.progress)}${button("Cancel", { icon: "x", variant: "ghost", size: "sm", attrs: html`data-books="cancel"` })}</div>` : "")}${(report ? html`<p class="books-report" role="status">${report}</p>` : "")}${(refused ? html`<div class="step-actions">${button(`Replace ${bookName(refused.book)} with this copy`, { icon: "trash", variant: "danger", attrs: html`data-books="replace"` })}${button(`Just reset ${bookName(refused.book)}`, { icon: "x", variant: "ghost", attrs: html`data-books="reset"` })}</div>` : "")}${(canStore ? "" : html`<p class="muted set-note">Saved books can't be read in this browser mode, so nothing can be unlocked here.</p>`)}${claudeHtml()}<p class="muted set-note">Your PDF is read on this device only: it is never uploaded. Once a book is unlocked the app keeps what it needs, so the PDF isn't needed again.</p>`);
+        html`<li data-book="${b.slug}"${asked?.slug === b.slug ? html` class="is-asked"` : ""}><strong>${bookName(b.slug)}</strong> <span class="muted">${statusHtml(b.slug)}${toolsOfBook(b.slug).length ? ` · adds ${toolsOfBook(b.slug).join(", ")}` : ""}</span></li>`)}</ul>${(asked ? html`<p class="books-hint">🔒 Open your <em>${bookName(asked.slug)}</em> PDF to unlock</p>` : "")}<input type="file" accept=".pdf,application/pdf" data-books="file" hidden><div class="step-actions">${button("Unlock a book…", { icon: "key-round", variant: "primary", attrs: html`data-books="pick"${job || !canStore ? " disabled" : ""}` })}${button("Lock / forget my books", { icon: "trash", variant: "danger", attrs: html`data-books="lock"` })}${devUnlockButton(canStore)}</div>${(picking !== null ? pickHtml() : planned ? planHtml(planned) : "")}${(job && !planned && picking === null ? html`<div class="books-progress" role="status">${progressHtml(job.progress)}${button("Cancel", { icon: "x", variant: "ghost", size: "sm", attrs: html`data-books="cancel"` })}</div>` : "")}${(report ? html`<p class="books-report" role="status">${report}</p>` : "")}${(refused ? html`<div class="step-actions">${button(`Replace ${bookName(refused.book)} with this copy`, { icon: "trash", variant: "danger", attrs: html`data-books="replace"` })}${button(`Just reset ${bookName(refused.book)}`, { icon: "x", variant: "ghost", attrs: html`data-books="reset"` })}</div>` : "")}${(canStore ? "" : html`<p class="muted set-note">Saved books can't be read in this browser mode, so nothing can be unlocked here.</p>`)}${claudeHtml()}<p class="muted set-note">Your PDF is read on this device only: it is never uploaded. Once a book is unlocked the app keeps what it needs, so the PDF isn't needed again.</p>`);
   };
   const onClick = (e: Event) => {
     const c = (e.target as HTMLElement).closest<HTMLElement>("[data-claude]");
@@ -578,10 +618,19 @@ export function renderBooks(host: HTMLElement): () => void {
     if (!b) return;
     const act = b.dataset.books;
     if (act === "pick") host.querySelector<HTMLInputElement>('[data-books="file"]')?.click();
+    else if (act === "choose") {
+      const book = b.dataset.book, edition = b.dataset.edition;
+      if (book && edition) job?.pick(book, edition);
+    }
+    else if (act === "unpick") job?.unpick();
     else if (act === "cancel") cancel();
     else if (act === "go") { planned = null; redraw(); job?.go(planOcr); }
+    else if (act === "change") { planned = null; redraw(); job?.change(); }
     else if (act === "lock") void lockBooks();
-    else if (act === "replace") void replaceRefused().then((f) => { if (f) void startImport(f); }).catch(() => { report = REPLACE_FAILED; redraw(); });
+    else if (act === "replace") {
+      const target = refused ? { book: refused.book, edition: refused.edition } : undefined;
+      void replaceRefused().then((f) => { if (f) void startImport(f, { target }); }).catch(() => { report = REPLACE_FAILED; redraw(); });
+    }
     else if (act === "reset") void resetRefused().then(() => void redraw()).catch(() => { report = RESET_FAILED; redraw(); });
     else if (import.meta.env.DEV && act === "dev-unlock") void devUnlockAll();
   };

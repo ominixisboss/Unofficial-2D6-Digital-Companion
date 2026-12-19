@@ -1,8 +1,9 @@
 import "fake-indexeddb/auto";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as store from "../src/lock/store";
 import { lockAll } from "../src/content";
 import { ImportCancelled, MAX_PDF_BYTES, MAX_PDF_PAGES, runImport, type ImportPlan } from "../src/lock/importer";
+import { digestFile } from "../src/lock/hash";
 import { rebuildSection } from "../src/lock/rebuild";
 import { FILE, FP, FREE_FILE, MANIFEST, S1, S2, TEXT_CELLS_MANIFEST, deps, fakes } from "./importfixture";
 // ------------------------------------------------------------------------------------------- localStorage
@@ -48,14 +49,319 @@ describe("runImport", () => {
 
   it("imports an unrecognised copy by page count, with every row unverified", async () => {
     const f = fakes();
-    const r = await runImport(new Blob([bytes("a different copy of the codex ", 3000)]), deps(f));
+    let asked = 0;
+    const r = await runImport(new Blob([bytes("a different copy of the codex ", 3000)]), { ...deps(f), choose: async () => { asked++; return undefined; } });
     expect(r).toEqual({ kind: "done", book: "codex", edition: "tablet", rows: 4, verified: 0, unverified: 4, by: "pages", text: { tried: 2, read: 2, ocr: 0 }, patches: { available: 1, tried: 0, hit: 0 } });
+    expect(asked).toBe(0);                                             // a unique page count needs no question
     const a = (await store.getSections()).find((s) => s.section.id === S1)!;
     // every hashed field, the title included, fails the check: the hashes are keyed to another file's bytes
     expect(a.unverified.sort()).toEqual(["-1:title", "0:0:0", "0:0:1", "0:1:0", "0:1:1", "0:2:0", "0:2:1"]);
     const t = a.section.blocks[0];
     expect(t.type === "table" && t.table.rows).toEqual([["Gold", "1O"], ["Si1ver", "Xyzzy"], ["Hemlet", "5"]]);
     expect((await store.getBooks()).map((x) => [x.slug, x.edition])).toEqual([["codex", "tablet"]]);
+  });
+
+  it("asks which book an unrecognised file is, and imports it as a chosen, unverified copy", async () => {
+    const f = fakes();
+    f.doc.pages = 9;                                                   // no edition has 9 pages, so only the user can say
+    const file = new Blob([bytes("unrecognised edition ", 3000)]);
+    const { fp } = await digestFile(file);
+    let asked: { pages: number } | undefined;
+    let plan: ImportPlan | undefined;
+    const r = await runImport(file, {
+      ...deps(f),
+      choose: async (info) => { asked = info; return { book: "codex", edition: "tablet" }; },
+      confirm: async (p) => { plan = p; },
+    });
+    expect(asked).toEqual({ pages: 9 });
+    expect(plan).toMatchObject({ book: "codex", edition: "tablet", by: "choice", pages: 9, read: 2, seconds: 6, ocrSeconds: 3, bytes: 240_000 });
+    expect(r).toEqual({ kind: "done", book: "codex", edition: "tablet", rows: 4, verified: 0, unverified: 4, by: "choice", text: { tried: 2, read: 2, ocr: 0 }, patches: { available: 1, tried: 0, hit: 0 } });
+    const secs = await store.getSections();
+    expect(secs.map((s) => s.section.id).sort()).toEqual([S1, S2].sort());
+    const a = secs.find((s) => s.section.id === S1)!;
+    expect(a.unverified.sort()).toEqual(["-1:title", "0:0:0", "0:0:1", "0:1:0", "0:1:1", "0:2:0", "0:2:1"]);
+    expect((await store.getBooks()).map((x) => [x.slug, x.edition, x.fp])).toEqual([["codex", "tablet", fp]]);
+  });
+
+  it("reads nothing when the user declines to pick a book for an unrecognised file", async () => {
+    const f = fakes();
+    f.doc.pages = 9;
+    const r = await runImport(new Blob([bytes("unrecognised edition ", 3000)]), { ...deps(f), choose: async () => undefined });
+    expect(r).toEqual({ kind: "unknown", pages: 9 });
+    expect(f.renders).toEqual([]);
+    expect(await store.getBooks()).toEqual([]);
+    expect(await store.getSections()).toEqual([]);
+  });
+
+  const invalidTargets: [string, { book: string; edition: string }][] = [
+    ["an unknown book", { book: "nope", edition: "tablet" }],
+    ["an edition the book does not have", { book: "codex", edition: "nope" }],
+    ["the free core book", { book: "core", edition: "tablet" }],
+  ];
+  it.each(invalidTargets)("reads nothing when the chosen target is %s", async (_name, target) => {
+    const f = fakes();
+    f.doc.pages = 9;
+    const r = await runImport(new Blob([bytes("unrecognised edition ", 3000)]), { ...deps(f), choose: async () => target });
+    expect(r).toEqual({ kind: "unknown", pages: 9 });
+    expect(f.renders).toEqual([]);
+    expect(await store.getBooks()).toEqual([]);
+    expect(await store.getSections()).toEqual([]);
+  });
+
+  it("refuses a chosen copy of a book already unlocked from a known edition", async () => {
+    const f = fakes();
+    await runImport(FILE, deps(f));
+    f.doc.pages = 9;
+    const r = await runImport(new Blob([bytes("unrecognised edition ", 3000)]), {
+      ...deps(f), choose: async () => ({ book: "codex", edition: "tablet" }),
+    });
+    expect(r).toEqual({ kind: "refused", book: "codex", edition: "tablet" });
+    const a = (await store.getSections()).find((s) => s.section.id === S1)!;
+    expect(a.unverified).toEqual(["0:1:1"]);                             // the recognised import is untouched
+  });
+
+  it("refuses a chosen edition whose tables need more pages than the file has", async () => {
+    const f = fakes();
+    f.doc.pages = 3;                                                   // no edition has 3 pages, so the user is asked
+    const m = {
+      ...MANIFEST,
+      sections: [...MANIFEST.sections, { id: "codex/p4-1", book: "codex", level: 2, chapter: null, pages: [4], blocks: [] }],
+    } as typeof MANIFEST;
+    let asked = 0;
+    const r = await runImport(new Blob([bytes("unrecognised edition ", 3000)]), {
+      ...deps(f), manifest: m, choose: async () => { asked++; return { book: "codex", edition: "tablet" }; },
+    });
+    expect(asked).toBe(1);
+    expect(r).toEqual({ kind: "short", book: "codex", pages: 3, needed: 4 });
+    expect(f.renders).toEqual([]);
+    expect(await store.getBooks()).toEqual([]);
+    expect(await store.getSections()).toEqual([]);
+  });
+
+  it("asks which book a page count shared by two editions is", async () => {
+    const f = fakes();
+    const m = {
+      ...MANIFEST,
+      books: MANIFEST.books.map((b) => b.slug === "codex"
+        ? { ...b, editions: [...b.editions, { id: "backers", fp: "0".repeat(64), pages: 2 }] }
+        : b),
+    } as typeof MANIFEST;
+    let asked: { pages: number } | undefined;
+    const r = await runImport(new Blob([bytes("ambiguous page count copy ", 3000)]), {
+      ...deps(f), manifest: m,
+      choose: async (info) => { asked = info; return { book: "codex", edition: "tablet" }; },
+    });
+    expect(asked).toEqual({ pages: 2 });
+    expect(r).toEqual({ kind: "done", book: "codex", edition: "tablet", rows: 4, verified: 0, unverified: 4, by: "choice", text: { tried: 2, read: 2, ocr: 0 }, patches: { available: 1, tried: 0, hit: 0 } });
+    expect((await store.getBooks()).map((x) => [x.slug, x.edition])).toEqual([["codex", "tablet"]]);
+  });
+
+  it("never asks which book the free version is", async () => {
+    const f = fakes();
+    let asked = 0;
+    expect(await runImport(FREE_FILE, {
+      ...deps(f), choose: async () => { asked++; return { book: "codex", edition: "tablet" }; },
+    })).toEqual({ kind: "free" });
+    expect(asked).toBe(0);
+    expect(f.openPdf).not.toHaveBeenCalled();
+  });
+
+  it("rejects a free book's own edition when the page count is ambiguous", async () => {
+    const f = fakes();
+    const m = {
+      ...MANIFEST,
+      books: MANIFEST.books.map((b) => b.slug === "core"
+        ? { ...b, editions: [{ id: "tablet", fp: "1".repeat(64), pages: 2 }] }
+        : b),
+    } as typeof MANIFEST;
+    let asked = 0;
+    const r = await runImport(new Blob([bytes("unrecognised edition ", 3000)]), {
+      ...deps(f), manifest: m,
+      choose: async () => { asked++; return { book: "core", edition: "tablet" }; },
+    });
+    expect(asked).toBe(1);                                              // 2 pages is codex's and core's alike
+    expect(r).toEqual({ kind: "unknown", pages: 2 });
+    expect(f.renders).toEqual([]);
+    expect(await store.getBooks()).toEqual([]);
+    expect(await store.getSections()).toEqual([]);
+  });
+
+  it("imports a file as a given target book by choice, without asking", async () => {
+    const f = fakes();
+    f.doc.pages = 9;                                                   // no edition has 9 pages
+    let asked = 0;
+    let plan: ImportPlan | undefined;
+    const r = await runImport(new Blob([bytes("unrecognised edition ", 3000)]), {
+      ...deps(f),
+      target: { book: "codex", edition: "tablet" },
+      choose: async () => { asked++; return undefined; },
+      confirm: async (p) => { plan = p; },
+    });
+    expect(asked).toBe(0);
+    expect(plan).toMatchObject({ book: "codex", edition: "tablet", by: "choice", pages: 9, read: 2 });
+    expect(r).toEqual({ kind: "done", book: "codex", edition: "tablet", rows: 4, verified: 0, unverified: 4, by: "choice", text: { tried: 2, read: 2, ocr: 0 }, patches: { available: 1, tried: 0, hit: 0 } });
+    expect((await store.getBooks()).map((x) => [x.slug, x.edition])).toEqual([["codex", "tablet"]]);
+  });
+
+  it("keeps a unique page-count copy as a page-count match when given its target", async () => {
+    const f = fakes();
+    let asked = 0;
+    let plan: ImportPlan | undefined;
+    const r = await runImport(new Blob([bytes("a different copy of the codex ", 3000)]), {
+      ...deps(f),
+      target: { book: "codex", edition: "tablet" },
+      choose: async () => { asked++; return undefined; },
+      confirm: async (p) => { plan = p; },
+    });
+    expect(asked).toBe(0);
+    expect(plan).toMatchObject({ book: "codex", edition: "tablet", by: "pages" });
+    expect(r).toMatchObject({ kind: "done", book: "codex", edition: "tablet", by: "pages", verified: 0, unverified: 4 });
+    const a = (await store.getSections()).find((s) => s.section.id === S1)!;
+    expect(a.unverified).toContain("-1:title");
+  });
+
+  it.each(invalidTargets)("reads nothing when the given target is %s and no page count matches", async (_name, target) => {
+    const f = fakes();
+    f.doc.pages = 9;
+    const r = await runImport(new Blob([bytes("unrecognised edition ", 3000)]), { ...deps(f), target });
+    expect(r).toEqual({ kind: "unknown", pages: 9 });
+    expect(f.renders).toEqual([]);
+    expect(await store.getBooks()).toEqual([]);
+    expect(await store.getSections()).toEqual([]);
+  });
+
+  it.each(invalidTargets)("falls back to the unique page-count match when the given target is %s", async (_name, target) => {
+    const f = fakes();
+    const r = await runImport(new Blob([bytes("a different copy of the codex ", 3000)]), { ...deps(f), target });
+    expect(r).toMatchObject({ kind: "done", book: "codex", edition: "tablet", by: "pages", verified: 0, unverified: 4 });
+    expect((await store.getBooks()).map((x) => [x.slug, x.edition])).toEqual([["codex", "tablet"]]);
+  });
+
+  it("refuses a given target of a book already unlocked from a known edition", async () => {
+    const f = fakes();
+    await runImport(FILE, deps(f));
+    f.doc.pages = 9;
+    let asked = 0;
+    const r = await runImport(new Blob([bytes("unrecognised edition ", 3000)]), {
+      ...deps(f),
+      target: { book: "codex", edition: "tablet" },
+      choose: async () => { asked++; return undefined; },
+    });
+    expect(asked).toBe(0);
+    expect(r).toEqual({ kind: "refused", book: "codex", edition: "tablet" });
+    const a = (await store.getSections()).find((s) => s.section.id === S1)!;
+    expect(a.unverified).toEqual(["0:1:1"]);                           // the recognised import is untouched
+  });
+
+  it("lets the plan change a page-count match to another book, then reads that book", async () => {
+    const f = fakes();
+    const m = {
+      ...MANIFEST,
+      books: [...MANIFEST.books, { slug: "companions", name: "Animal Companions", free: false, editions: [{ id: "v1", fp: "2".repeat(64), pages: 44 }] }],
+      sections: [...MANIFEST.sections, { id: "companions/p1-1", book: "companions", level: 2, chapter: null, pages: [1], blocks: [] }],
+    } as typeof MANIFEST;
+    const plans: ImportPlan[] = [];
+    let asked: { pages: number } | undefined;
+    const r = await runImport(new Blob([bytes("a different copy of the codex ", 3000)]), {
+      ...deps(f), manifest: m,
+      choose: async (info) => { asked = info; return { book: "companions", edition: "v1" }; },
+      confirm: async (p) => { plans.push(p); return plans.length === 1 ? { ocr: false, change: true } : undefined; },
+    });
+    expect(asked).toEqual({ pages: 2 });
+    expect(plans.map((p) => [p.book, p.edition, p.by])).toEqual([["codex", "tablet", "pages"], ["companions", "v1", "choice"]]);
+    expect(plans[1]).toMatchObject({ pages: 2, read: 1 });
+    expect(r).toMatchObject({ kind: "done", book: "companions", edition: "v1", by: "choice", rows: 0, verified: 0, unverified: 0 });
+    expect((await store.getBooks()).map((x) => [x.slug, x.edition])).toEqual([["companions", "v1"]]);
+    expect((await store.getSections()).map((s) => s.section.id)).toEqual(["companions/p1-1"]);
+  });
+
+  it("reads nothing and closes the PDF when the picker is cancelled after Change book", async () => {
+    const f = fakes();
+    const close = vi.fn();
+    f.doc.close = close;
+    let asked = 0;
+    const r = await runImport(new Blob([bytes("a different copy of the codex ", 3000)]), {
+      ...deps(f),
+      choose: async () => { asked++; return undefined; },
+      confirm: async () => ({ ocr: false, change: true }),
+    });
+    expect(asked).toBe(1);
+    expect(r).toEqual({ kind: "unknown", pages: 2 });
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(f.renders).toEqual([]);
+    expect(await store.getBooks()).toEqual([]);
+  });
+
+  it("ignores Change book on a fingerprint match (its rows are verified)", async () => {
+    const f = fakes();
+    let confirms = 0, asked = 0;
+    const r = await runImport(FILE, {
+      ...deps(f),
+      choose: async () => { asked++; return undefined; },
+      confirm: async () => { confirms++; return { ocr: false, change: true }; },
+    });
+    expect(confirms).toBe(1);
+    expect(asked).toBe(0);
+    expect(r).toMatchObject({ kind: "done", book: "codex", edition: "tablet", by: "hash" });
+  });
+
+  it("closes the PDF when the run aborts while waiting for the user to pick a book", async () => {
+    const f = fakes();
+    f.doc.pages = 9;
+    const close = vi.fn();
+    f.doc.close = close;
+    const ac = new AbortController();
+    await expect(runImport(new Blob([bytes("unrecognised edition ", 3000)]), {
+      ...deps(f, ac.signal),
+      choose: async () => { ac.abort(); return { book: "codex", edition: "tablet" }; },
+    })).rejects.toBeInstanceOf(ImportCancelled);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(f.renders).toEqual([]);
+    expect(await store.getBooks()).toEqual([]);
+    expect(await store.getSections()).toEqual([]);
+  });
+
+  it("closes the PDF when the book question's promise rejects on abort", async () => {
+    const f = fakes();
+    f.doc.pages = 9;
+    const close = vi.fn();
+    f.doc.close = close;
+    const ac = new AbortController();
+    await expect(runImport(new Blob([bytes("unrecognised edition ", 3000)]), {
+      ...deps(f, ac.signal),
+      choose: () => new Promise((_, reject) => {
+        ac.signal.addEventListener("abort", () => reject(new ImportCancelled()), { once: true });
+        ac.abort();
+      }),
+    })).rejects.toBeInstanceOf(ImportCancelled);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(f.renders).toEqual([]);
+    expect(await store.getBooks()).toEqual([]);
+    expect(await store.getSections()).toEqual([]);
+  });
+
+  it("asks which book again on a resumed chosen import, and reads only the pages left", async () => {
+    const f = fakes();
+    f.doc.pages = 9;
+    const file = new Blob([bytes("unrecognised edition ", 3000)]);
+    const ac = new AbortController();
+    await expect(runImport(file, {
+      ...deps(f, ac.signal, (p) => { if (p.phase === "pages" && p.done === 1) ac.abort(); }),
+      choose: async () => ({ book: "codex", edition: "tablet" }),
+    })).rejects.toBeInstanceOf(ImportCancelled);
+    expect((await store.getSections()).map((s) => s.section.id)).toEqual([S1]);
+
+    const f2 = fakes();
+    f2.doc.pages = 9;
+    let plan: ImportPlan | undefined;
+    const r = await runImport(file, {
+      ...deps(f2),
+      choose: async () => ({ book: "codex", edition: "tablet" }),
+      confirm: async (p) => { plan = p; },
+    });
+    // Only page 2 is left, with its one text cell (the heading) priced for the OCR fallback.
+    expect(plan).toMatchObject({ book: "codex", edition: "tablet", by: "choice", pages: 9, read: 1, seconds: 3, ocrSeconds: 2, bytes: 120_000 });
+    expect(r).toMatchObject({ kind: "done", by: "choice", rows: 4, verified: 0, unverified: 4 });
   });
 
   it("falls back to OCR for text that reads nothing, and checks that reading against the hash", async () => {

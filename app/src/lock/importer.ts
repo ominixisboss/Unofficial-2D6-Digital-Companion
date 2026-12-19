@@ -38,13 +38,19 @@ const EST_BYTES_PER_PAGE = 120_000;
  */
 const EST_OCR_SECONDS_PER_CELL = 1.5;
 
+/** How a PDF was identified: by its fingerprint ("hash"), by a unique page count ("pages"), or by the user ("choice"). */
+export type ImportMatch = "hash" | "pages" | "choice";
+
+/** A book and edition the user picked for a PDF that no edition identified (no match or an ambiguous page count). */
+export interface ImportTarget { book: string; edition: string }
+
 /**
  * What a run is about to do, offered before any page is read so it can be declined first: how the file was
  * recognised, how big it is, and roughly how long and how much device space it will take. `read` counts the
  * pages still to read, so a resumed run is cheaper.
  */
 export interface ImportPlan {
-  book: string; edition: string; by: "hash" | "pages";
+  book: string; edition: string; by: ImportMatch;                  // match kind (see ImportMatch)
   pages: number;                                                   // pages in the file
   read: number;                                                    // pages it will read (fewer on a resumed run)
   seconds: number;                                                 // estimate, for `read`
@@ -54,17 +60,18 @@ export interface ImportPlan {
 
 /**
  * What the user chose at the plan. `ocr`: retry a text-kind field that reads nothing with OCR of the same box
- * (slower; the only way to read a scanned copy's text, which has no text layer where its cells sit).
+ * (slower; the only way to read a scanned copy's text, which has no text layer where its cells sit). `change`:
+ * the user wants a different book for this PDF (a page-count or chosen match): ask which book again.
  */
-export interface ImportChoice { ocr: boolean }
+export interface ImportChoice { ocr: boolean; change?: boolean }
 
 export type ImportReport =
   | { kind: "free" }
-  /** Not readable as a PDF, or its page count is not exactly one known edition's (`pages`: if it could be counted). */
+  /** Not readable as a PDF, or no fingerprint or page count identified it and no book was chosen (`pages`: if it could be counted). */
   | { kind: "unknown"; pages?: number }
   /** The matched edition needs pages this file does not have: nothing was read from it and nothing was stored. */
   | { kind: "short"; book: string; pages: number; needed: number }
-  /** The book is already unlocked from a recognised edition: this page-count copy would replace verified rows. */
+  /** The book is already unlocked from a recognised edition: this unverified copy would replace verified rows. */
   | { kind: "refused"; book: string; edition: string }
   /** Over MAX_PDF_BYTES: the file is neither hashed nor opened. */
   | { kind: "too-large"; bytes: number; max: number }
@@ -74,8 +81,9 @@ export type ImportReport =
       /**
        * "hash": the bytes matched the edition's fingerprint, so every row could be checked against it.
        * "pages": only the page count matched (an unrecognised copy of the edition), so every row is unverified.
+       * "choice": the user picked the book and edition for a file that matched no edition; every row is unverified.
        */
-      by: "hash" | "pages";
+      by: ImportMatch;
       /**
        * Text-kind fields this run tried to read, those whose reading came back with any text at all, and how many
        * of those came from the OCR fallback (their text layer was empty). A copy with `tried > 0` and
@@ -104,6 +112,10 @@ export interface ImportDeps {
   encodePage?(img: RGBAImage): Promise<Blob>;
   /** Asked once the file is understood and before the first page is read; throw ImportCancelled to stop. */
   confirm?(plan: ImportPlan): Promise<ImportChoice | void>;
+  /** Asked when no fingerprint or page count identifies the edition; returns the user's pick, or undefined to stop. */
+  choose?(info: { pages: number }): Promise<ImportTarget | undefined>;
+  /** A book/edition already chosen for this file (Replace after a refused copy): used before page-count matching or choosing. */
+  target?: ImportTarget;
 }
 
 /** The run stopped: cancelled, or the books were locked (forgotten) while it ran. */
@@ -230,38 +242,6 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
   }
   check();
   if (doc.pages > MAX_PDF_PAGES) { doc.close(); return { kind: "too-many-pages", pages: doc.pages, max: MAX_PDF_PAGES }; }
-  if (!hit) {
-    // No fingerprint matched. The manifest's page numbers are what place every cell, so an unrecognised copy of
-    // an edition still imports when its page count is exactly that edition's - but the hashes are keyed to the
-    // edition's own bytes, so nothing can be checked and every row is stored unverified. Only an unambiguous
-    // page count is accepted: two editions (or books) with the same count would leave the choice to chance.
-    const same = manifest.books.flatMap((b) => b.editions.filter((e) => e.pages === doc.pages).map((edition) => ({ book: b, edition })));
-    if (same.length !== 1) { doc.close(); return { kind: "unknown", pages: doc.pages }; }
-    hit = same[0];
-  }
-  const { book, edition } = hit;
-  const by: "hash" | "pages" = edition.fp === fp ? "hash" : "pages";
-  const slug = book.slug, ed = edition.id;
-  if (by === "pages") {
-    // Re-picking a different copy of a book that is already unlocked from a recognised edition would overwrite
-    // its verified rows with unchecked ones. Refuse it: starting over from this copy is what Lock is for.
-    const rec = (await store.getBooks()).find((b) => b.slug === slug);
-    if (rec && book.editions.some((e) => e.fp === rec.fp)) { doc.close(); return { kind: "refused", book: slug, edition: ed }; }
-  }
-
-  const plans: Plan[] = manifest.sections.filter((s) => s.book === slug).map((s) => {
-    const fields = fieldsOf(s);
-    const pages = sectionPages(s, fields);
-    return { s, fields, last: pages.length ? Math.max(...pages) : 0 };
-  });
-  // A file that ends before the book's last needed page would store a half-read book: refuse it instead. Every
-  // shipped edition covers every page its book needs, so this can only fire on a file that is too short.
-  const needed = Math.max(0, ...plans.map((p) => p.last));
-  if (doc.pages < needed) { doc.close(); return { kind: "short", book: slug, pages: doc.pages, needed }; }
-  const prog = await store.getProgress(slug);
-  const resumeAt = prog && prog.fp === fp ? prog.page : 0;     // pages up to here: sections stored, images saved
-  const pending = plans.filter((p) => p.last === 0 || p.last > resumeAt); // a page-less one is (re)stored every run
-  const results = new Map<string, Map<string, CellResult>>(pending.map((p) => [p.s.id, new Map()]));
   const stats: Stats = { tried: 0, hit: 0, text: { tried: 0, read: 0, ocr: 0 } };
   let ocrFallback = false;                                      // the plan's choice: OCR text fields that read nothing
   const encode = deps.encodePage ?? webpPage;
@@ -276,10 +256,72 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
   };
   let ocr: Promise<Ocr> | undefined;
   const getOcr = () => (ocr ??= deps.createOcr().then((o) => { deps.onAlive?.(); return o; })); // the model load can be slow
+  /** The book and edition a user target names, if it is a non-free book and an edition of it. */
+  const resolveTarget = (t: ImportTarget | undefined) => {
+    const b = t ? manifest.books.find((x) => x.slug === t.book && !x.free) : undefined;
+    const e = t ? b?.editions.find((x) => x.id === t.edition) : undefined;
+    return b && e ? { book: b, edition: e } : undefined;
+  };
+  let target = deps.target;
+  let change = false;                                           // the plan's "Change book": ignore the match and ask
+  let slug = "", ed = "";
+  let edition!: Edition;
+  let by: ImportMatch = "choice";
+  let plans: Plan[] = [], pending: Plan[] = [], pages: number[] = [];
+  let results = new Map<string, Map<string, CellResult>>();
+  let resumeAt = 0;
   try {
-    // Every page has a number ≥ 1 (the manifest's schema) and is ≤ doc.pages (the `needed` guard above).
-    const pages = [...new Set(plans.flatMap((p) => sectionPages(p.s, p.fields)))].sort((a, b) => a - b);
-    if (deps.confirm) {
+    for (;;) {
+      let picked: { book: Manifest["books"][number]; edition: Edition } | undefined = hit;
+      let byPages = false;
+      if (!picked) {
+        // No fingerprint matched. The manifest's page numbers are what place every cell, so an unrecognised copy of
+        // an edition still imports when its page count is exactly that edition's - but the hashes are keyed to the
+        // edition's own bytes, so nothing can be checked and every row is stored unverified. An unmatched or
+        // ambiguous page count asks the user which book it is: any file can be imported as any book, unverified.
+        // A target (a choice carried through Replace) is used first, so the user is not asked again. "Change book"
+        // on the plan ignores the page count and any target, and asks the user again.
+        const same = manifest.books.flatMap((b) => b.editions.filter((e) => e.pages === doc.pages).map((edition) => ({ book: b, edition })));
+        const targeted = change ? undefined : resolveTarget(target);
+        if (targeted) {
+          picked = targeted;
+          // A target whose page count also uniquely matched that same edition is still a page-count copy.
+          byPages = same.length === 1 && same[0].book === targeted.book && same[0].edition === targeted.edition;
+        } else if (!change && same.length === 1) { picked = same[0]; byPages = true; }
+        else if (deps.choose) {
+          const chosen = await deps.choose({ pages: doc.pages });
+          check();
+          picked = resolveTarget(chosen);
+        }
+        if (!picked) return { kind: "unknown", pages: doc.pages }; // finally closes the PDF
+      }
+      edition = picked.edition;
+      by = edition.fp === fp ? "hash" : byPages ? "pages" : "choice";
+      slug = picked.book.slug;
+      ed = edition.id;
+      if (by !== "hash") {
+        // Re-picking a different copy (a page-count match or a book the user chose) of a book that is already
+        // unlocked from a recognised edition would overwrite its verified rows with unchecked ones. Refuse it:
+        // starting over from this copy is what Lock is for.
+        const rec = (await store.getBooks()).find((b) => b.slug === slug);
+        if (rec && picked.book.editions.some((e) => e.fp === rec.fp)) return { kind: "refused", book: slug, edition: ed };
+      }
+      plans = manifest.sections.filter((s) => s.book === slug).map((s) => {
+        const fields = fieldsOf(s);
+        const pgs = sectionPages(s, fields);
+        return { s, fields, last: pgs.length ? Math.max(...pgs) : 0 };
+      });
+      // A file that ends before the book's last needed page would store a half-read book: refuse it instead. Every
+      // shipped edition covers every page its book needs, so this can only fire on a file that is too short.
+      const needed = Math.max(0, ...plans.map((p) => p.last));
+      if (doc.pages < needed) return { kind: "short", book: slug, pages: doc.pages, needed };
+      const prog = await store.getProgress(slug);
+      resumeAt = prog && prog.fp === fp ? prog.page : 0;        // pages up to here: sections stored, images saved
+      pending = plans.filter((p) => p.last === 0 || p.last > resumeAt); // a page-less one is (re)stored every run
+      results = new Map(pending.map((p) => [p.s.id, new Map()]));
+      // Every page has a number ≥ 1 (the manifest's schema) and is ≤ doc.pages (the `needed` guard above).
+      pages = [...new Set(plans.flatMap((p) => sectionPages(p.s, p.fields)))].sort((a, b) => a - b);
+      if (!deps.confirm) break;
       const read = pages.filter((p) => p > resumeAt).length;
       // Every text-kind field still to read could lack a text layer (a scan), so each is priced as an OCR cell.
       const ocrCells = plans.reduce((sum, pl) => sum + pl.fields.filter((f) =>
@@ -292,6 +334,9 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
       });
       check();
       ocrFallback = choice?.ocr === true;
+      if (!choice?.change || by === "hash") break;            // only a page-count or chosen match can change its book
+      target = undefined;
+      change = true;
     }
     for (const [k, p] of pages.entries()) {
       check();

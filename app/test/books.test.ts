@@ -38,18 +38,21 @@ function shown(): string {
 const lastReport = () => (/<p class="books-report" role="status">(.*?)<\/p>/.exec(shown())?.[1] ?? "").replace(/&#39;/g, "'");
 
 /** The Books card plus a way to press its [data-books] buttons (the fake host has no DOM to click). */
-function card(): { html: () => string; press(act: string): void; change(act: string, on: boolean): void; close(): void } {
+function card(): { html: () => string; fileClick: ReturnType<typeof vi.fn>; press(act: string, data?: Record<string, string>): void; change(act: string, on: boolean): void; close(): void } {
   const on: Record<string, ((e: unknown) => void)[]> = {};
+  const fileClick = vi.fn();
   const host = {
     innerHTML: "",
     addEventListener(t: string, fn: (e: unknown) => void) { (on[t] ??= []).push(fn); },
     removeEventListener() {},
+    querySelector(sel: string) { return sel === '[data-books="file"]' ? { click: fileClick } : null; },
   };
   const close = renderBooks(host as unknown as HTMLElement);
   return {
     html: () => host.innerHTML,
-    press(act) {
-      const el = { dataset: { books: act }, closest: (sel: string) => (sel === "[data-books]" ? el : null) } as unknown as HTMLElement;
+    fileClick,
+    press(act, data = {}) {
+      const el = { dataset: { books: act, ...data }, closest: (sel: string) => (sel === "[data-books]" ? el : null) } as unknown as HTMLElement;
       for (const fn of on.click ?? []) fn({ target: el });
     },
     change(act, checked) {
@@ -110,7 +113,7 @@ describe("Books: finishing an import on the main thread", () => {
     await unlockByPages();
     expect(bookStatus("codex")).toContain("not hash-verified");
     // The buttons would only ever produce mismatches: the card points at the saved page images instead.
-    expect(shown()).toContain("matched by page count only");
+    expect(shown()).toContain("not the recognised edition file");
     expect(shown()).not.toContain("Export rows to check");
   });
 
@@ -234,6 +237,221 @@ describe("Books: finishing an import on the main thread", () => {
     expect(bookStatus("codex")).toContain("2 of 4 rows verified");
   });
 
+  it("asks which book an unrecognised PDF is, and is not a stall while it waits", async () => {
+    const posted: string[] = [];
+    const w: WorkerLike & { send(m: FromWorker): void } = {
+      onmessage: null, onerror: null, onmessageerror: null,
+      postMessage: vi.fn((m: ToWorker) => void posted.push(m.type)),
+      terminate: vi.fn(),
+      send(m) { w.onmessage?.({ data: m } as MessageEvent<FromWorker>); },
+    };
+    const done = startImport(FILE, { worker: () => w, paths: PATHS, stallMs: 60 });
+    w.send({ type: "choose", pages: 9 });
+    const c = card();
+    expect(c.html()).toContain("Pick the book for this PDF?");
+    expect(c.html()).toContain("It has 9 pages. Pick the book and edition to read it as.");
+    expect(c.html()).toContain('data-books="choose" data-book="codex" data-edition="tablet"');
+    expect(c.html()).toContain('data-books="unpick"');
+
+    // Longer than the watchdog's limit: a user choosing the book must not be taken for a stalled run.
+    await wait(160);
+    expect(c.html()).toContain("Pick the book for this PDF?");
+    expect(c.html()).not.toContain("stopped responding");
+    expect(posted).toEqual(["start"]);                                 // nothing has begun
+
+    c.press("choose", { book: "codex", edition: "tablet" });
+    expect(posted).toEqual(["start", "pick"]);
+    expect(w.postMessage).toHaveBeenCalledWith({ type: "pick", book: "codex", edition: "tablet" });
+    expect(c.html()).not.toContain("Pick the book for this PDF?");     // the picker gives way to the plan
+    w.send({ type: "plan", plan: { book: "codex", edition: "tablet", by: "choice", pages: 9, read: 2, seconds: 6, ocrSeconds: 3, bytes: 240_000 } });
+    expect(c.html()).toContain("chosen by you, so its rows will be saved unverified");
+    w.send({ type: "report", report: { kind: "unknown", pages: 9 } });
+    await done;
+    c.close();
+  });
+
+  it("offers Change book only on an unverified plan, and it opens the picker again", async () => {
+    const posted: string[] = [];
+    const w: WorkerLike & { send(m: FromWorker): void } = {
+      onmessage: null, onerror: null, onmessageerror: null,
+      postMessage: vi.fn((m: ToWorker) => void posted.push(m.type)),
+      terminate: vi.fn(),
+      send(m) { w.onmessage?.({ data: m } as MessageEvent<FromWorker>); },
+    };
+    const done = startImport(FILE, { worker: () => w, paths: PATHS });
+    w.send({ type: "plan", plan: { book: "codex", edition: "tablet", by: "pages", pages: 2, read: 2, seconds: 6, ocrSeconds: 3, bytes: 240_000 } });
+    const c = card();
+    expect(c.html()).toContain('data-books="change"');
+    expect(c.html()).toContain("Change book");
+    c.press("change");
+    expect(w.postMessage).toHaveBeenCalledWith({ type: "change" });
+    expect(posted).toEqual(["start", "change"]);
+    expect(c.html()).not.toContain("Start reading");                     // the plan gives way to the picker
+    w.send({ type: "choose", pages: 2 });
+    expect(c.html()).toContain("Pick the book for this PDF?");
+    c.press("choose", { book: "companions", edition: "v1" });
+    expect(w.postMessage).toHaveBeenCalledWith({ type: "pick", book: "companions", edition: "v1" });
+    w.send({ type: "plan", plan: { book: "companions", edition: "v1", by: "choice", pages: 2, read: 1, seconds: 3, ocrSeconds: 0, bytes: 120_000 } });
+    expect(c.html()).toContain("chosen by you, so its rows will be saved unverified");
+    expect(c.html()).toContain('data-books="change"');
+    w.send({ type: "report", report: { kind: "unknown", pages: 2 } });
+    await done;
+    c.close();
+  });
+
+  it("shows no Change book button on a fingerprint plan", async () => {
+    const w = fakeWorker();
+    const done = startImport(FILE, { worker: () => w, paths: PATHS });
+    w.send({ type: "plan", plan: { book: "codex", edition: "tablet", by: "hash", pages: 2, read: 2, seconds: 6, ocrSeconds: 3, bytes: 240_000 } });
+    const c = card();
+    expect(c.html()).toContain("Start reading");
+    expect(c.html()).not.toContain('data-books="change"');
+    w.send({ type: "report", report: { kind: "unknown", pages: 2 } });
+    await done;
+    c.close();
+  });
+
+  it("leaves the picker with nothing read when Cancel is pressed", async () => {
+    const w = fakeWorker();
+    const done = startImport(FILE, { worker: () => w, paths: PATHS });
+    w.send({ type: "choose", pages: 9 });
+    const c = card();
+    expect(c.html()).toContain("Pick the book for this PDF?");
+    c.press("unpick");
+    expect(w.postMessage).toHaveBeenCalledWith({ type: "unpick" });
+    expect(c.html()).not.toContain("Pick the book for this PDF?");
+    w.send({ type: "report", report: { kind: "unknown", pages: 9 } });
+    await done;
+    c.close();
+  });
+
+  it("lists every non-free edition in the picker and no free one", async () => {
+    const multi = {
+      ...MANIFEST,
+      books: [
+        { slug: "core", name: "Core Rules", free: true, editions: [{ id: "core-v1", fp: "a".repeat(64), pages: 2 }] },
+        { slug: "codex", name: "Tables Codex", free: false, editions: [{ id: "tablet", fp: "b".repeat(64), pages: 2 }, { id: "backers", fp: "c".repeat(64), pages: 145 }], freeFp: ["d".repeat(64)] },
+        { slug: "realm", name: "Realm", free: false, editions: [{ id: "v1", fp: "e".repeat(64), pages: 266 }] },
+      ],
+    };
+    await initContent(async (p: string) => structuredClone(p.endsWith("manifest.json") ? multi
+      : { books: [{ slug: "core", title: "Core Rules", missing_pages: [], page_images: [], free: true }], sections: [] }));
+    const w = fakeWorker();
+    const done = startImport(FILE, { worker: () => w, paths: PATHS });
+    w.send({ type: "choose", pages: 9 });
+    const c = card();
+    expect(c.html()).toContain('data-books="choose" data-book="codex" data-edition="tablet"');
+    expect(c.html()).toContain("Codex Full — tablet edition (2 pages)");
+    expect(c.html()).toContain('data-books="choose" data-book="codex" data-edition="backers"');
+    expect(c.html()).toContain("Codex Full — backers edition (145 pages)");
+    expect(c.html()).toContain('data-books="choose" data-book="realm" data-edition="v1"');
+    expect(c.html()).toContain("Realm — v1 edition (266 pages)");
+    expect(c.html()).not.toContain('data-books="choose" data-book="core"');       // free books cannot be picked
+    w.send({ type: "report", report: { kind: "unknown", pages: 9 } });
+    await done;
+    c.close();
+  });
+
+  it("shows a chosen copy as not hash-verified in the status and Claude panel", async () => {
+    const copy = new Blob([new TextEncoder().encode("a chosen codex copy ".repeat(3000))]);
+    const f = fakes();
+    f.doc.pages = 9;
+    const r = (await runImport(copy, { ...deps(f), choose: async () => ({ book: "codex", edition: "tablet" }) })) as ImportReport;
+    expect(r).toMatchObject({ kind: "done", by: "choice" });
+    const w = fakeWorker();
+    const done = startImport(copy, { worker: () => w, paths: PATHS });
+    w.send({ type: "report", report: r });
+    await done;
+    await refreshBookState();
+    expect(bookStatus("codex")).toContain("0 of 4 rows verified");
+    expect(bookStatus("codex")).toContain("⚠ not hash-verified (not a recognised edition file)");
+    expect(shown()).toContain("is not the recognised edition file");
+    expect(shown()).not.toContain("Export rows to check");
+  });
+
+  it("restarts the watchdog after the book is chosen", async () => {
+    const w = fakeWorker();
+    const done = startImport(FILE, { worker: () => w, paths: PATHS, stallMs: 40 });
+    w.send({ type: "choose", pages: 9 });
+    const c = card();
+    c.press("choose", { book: "codex", edition: "tablet" });
+    await done;
+    expect(w.terminate).toHaveBeenCalled();
+    expect(c.html()).toContain("The import stopped responding.");
+    c.close();
+  });
+
+  it("restarts the watchdog after the picker is cancelled", async () => {
+    const w = fakeWorker();
+    const done = startImport(FILE, { worker: () => w, paths: PATHS, stallMs: 40 });
+    w.send({ type: "choose", pages: 9 });
+    const c = card();
+    c.press("unpick");
+    await done;
+    expect(w.terminate).toHaveBeenCalled();
+    expect(c.html()).toContain("The import stopped responding.");
+    c.close();
+  });
+
+  it("says nothing was read when the book picker is cancelled", async () => {
+    const w = fakeWorker();
+    const done = startImport(FILE, { worker: () => w, paths: PATHS });
+    w.send({ type: "choose", pages: 9 });
+    const c = card();
+    c.press("unpick");
+    w.send({ type: "report", report: { kind: "unknown", pages: 9 } });
+    await done;
+    expect(lastReport()).toContain("That PDF (9 pages) wasn't matched to a book and no book was chosen, so nothing was read from it.");
+    c.close();
+  });
+
+  it("shows no plan and picker together, and choose clears a planned plan", async () => {
+    const w = fakeWorker();
+    const done = startImport(FILE, { worker: () => w, paths: PATHS });
+    w.send({ type: "plan", plan: { book: "codex", edition: "tablet", by: "hash", pages: 2, read: 2, seconds: 6, ocrSeconds: 12, bytes: 240_000 } });
+    const c = card();
+    expect(c.html()).toContain("Start reading");
+    w.send({ type: "choose", pages: 9 });
+    expect(c.html()).toContain("Pick the book for this PDF?");
+    expect(c.html()).not.toContain("Start reading");
+    w.send({ type: "report", report: { kind: "unknown", pages: 9 } });
+    await done;
+    c.close();
+  });
+
+  it("keeps the main Unlock button opening the file input", () => {
+    const c = card();
+    c.press("pick");
+    expect(c.fileClick).toHaveBeenCalledTimes(1);
+    c.close();
+  });
+
+  it("says a chosen copy was not hash-verified because the user chose its book", async () => {
+    const report: ImportReport = { kind: "done", book: "codex", edition: "tablet", rows: 4, verified: 0, unverified: 4, by: "choice", text: { tried: 2, read: 2, ocr: 0 }, patches: { available: 1, tried: 0, hit: 0 } };
+    const w = fakeWorker();
+    const done = startImport(FILE, { worker: () => w, paths: PATHS });
+    w.send({ type: "report", report });
+    await done;
+    const r = lastReport();
+    expect(r).toContain("this copy was imported as <em>Codex Full</em> because you chose it");
+    expect(r).toContain('<strong class="warn nowrap">⚠ Not hash-verified:</strong>');
+    expect(r).not.toContain("matched by page count only");
+    expect(r).toContain("0 of 4 rows verified");
+  });
+
+  it("says a chosen scan has no readable text, not that its rows can be checked", async () => {
+    const report: ImportReport = { kind: "done", book: "codex", edition: "tablet", rows: 4, verified: 0, unverified: 4, by: "choice", text: { tried: 2, read: 0, ocr: 0 }, patches: { available: 1, tried: 0, hit: 0 } };
+    const w = fakeWorker();
+    const done = startImport(FILE, { worker: () => w, paths: PATHS });
+    w.send({ type: "report", report });
+    await done;
+    const r = lastReport();
+    expect(r).toContain('<strong class="warn nowrap">⚠ No readable text:</strong>');
+    expect(r).toContain("because you chose it");
+    expect(r).not.toContain("matched by page count only");
+    expect(r).not.toContain("need checking");
+  });
+
   it("replaces only the refused book, and only when asked", async () => {
     const copy = await unlockThenRefuse();
     expect(shown()).toContain("Replace Codex Full with this copy");
@@ -256,6 +474,60 @@ describe("Books: finishing an import on the main thread", () => {
     expect(await store.getSections()).toEqual([]);
     expect(bookStatus("codex")).toContain("Locked");
     expect(shown()).not.toContain("Replace Codex Full");                        // the choice is gone with the book
+  });
+
+  it("posts a chosen target in the Worker start message, and none when not given", async () => {
+    const w = fakeWorker();
+    const done = startImport(FILE, { worker: () => w, paths: PATHS, target: { book: "codex", edition: "tablet" } });
+    expect(w.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "start", target: { book: "codex", edition: "tablet" } }));
+    w.send({ type: "report", report: { kind: "unknown", pages: 2 } });
+    await done;
+
+    const w2 = fakeWorker();
+    const done2 = startImport(FILE, { worker: () => w2, paths: PATHS });
+    const start = (w2.postMessage as ReturnType<typeof vi.fn>).mock.calls
+      .map(([m]) => m as Record<string, unknown>).find((m) => m.type === "start");
+    expect(start).toBeDefined();
+    expect(start).not.toHaveProperty("target");
+    w2.send({ type: "report", report: { kind: "unknown", pages: 2 } });
+    await done2;
+  });
+
+  it("restarts a refused copy as the same book and edition when Replace is pressed", async () => {
+    const g2 = globalThis as Record<string, unknown>;
+    const saved = { document: g2.document, confirm: g2.confirm, Worker: g2.Worker };
+    const workers: { postMessage: ReturnType<typeof vi.fn>; send(m: FromWorker): void }[] = [];
+    class FakeWorker {
+      onmessage: ((e: MessageEvent<FromWorker>) => void) | null = null;
+      onerror: ((e: unknown) => void) | null = null;
+      postMessage = vi.fn();
+      terminate = vi.fn();
+      constructor() { workers.push(this); }
+      send(m: FromWorker) { this.onmessage?.({ data: m } as MessageEvent<FromWorker>); }
+    }
+    g2.document = { baseURI: "http://localhost/", hidden: false, addEventListener() {}, removeEventListener() {} };
+    g2.confirm = () => true;
+    g2.Worker = FakeWorker;
+    try {
+      const w = fakeWorker();
+      const done = startImport(FILE, { worker: () => w, paths: PATHS });
+      w.send({ type: "report", report: { kind: "refused", book: "codex", edition: "tablet" } });
+      await done;
+      const c = card();
+      expect(c.html()).toContain("Replace Codex Full with this copy");
+      c.press("replace");
+      for (let i = 0; i < 100 && workers.length === 0; i++) await tick();
+      expect(workers).toHaveLength(1);
+      expect(workers[0].postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "start", target: { book: "codex", edition: "tablet" } }));
+      workers[0].send({ type: "report", report: { kind: "unknown", pages: 2 } });
+      await tick();
+      await tick();
+      c.close();
+    } finally {
+      if (saved.document === undefined) delete g2.document; else g2.document = saved.document;
+      if (saved.confirm === undefined) delete g2.confirm; else g2.confirm = saved.confirm;
+      if (saved.Worker === undefined) delete g2.Worker; else g2.Worker = saved.Worker;
+    }
   });
 
   it("refuses a write that began before a per-book reset", async () => {
