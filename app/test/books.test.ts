@@ -474,6 +474,7 @@ describe("Books: finishing an import on the main thread", () => {
     expect(await store.getSections()).toEqual([]);
     expect(bookStatus("codex")).toContain("Locked");
     expect(shown()).not.toContain("Replace Codex Full");                        // the choice is gone with the book
+    expect(shown()).not.toContain('data-books="change"');
   });
 
   it("posts a chosen target in the Worker start message, and none when not given", async () => {
@@ -489,6 +490,7 @@ describe("Books: finishing an import on the main thread", () => {
       .map(([m]) => m as Record<string, unknown>).find((m) => m.type === "start");
     expect(start).toBeDefined();
     expect(start).not.toHaveProperty("target");
+    expect(start).not.toHaveProperty("change");
     w2.send({ type: "report", report: { kind: "unknown", pages: 2 } });
     await done2;
   });
@@ -528,6 +530,49 @@ describe("Books: finishing an import on the main thread", () => {
       if (saved.confirm === undefined) delete g2.confirm; else g2.confirm = saved.confirm;
       if (saved.Worker === undefined) delete g2.Worker; else g2.Worker = saved.Worker;
     }
+  });
+
+  /** Starts an import, ends it with `report`, presses Change book, and returns the card and the new start message. */
+  async function changeAfter(report: ImportReport): Promise<{ html: string; start: Record<string, unknown> }> {
+    const workers: ReturnType<typeof fakeWorker>[] = [];
+    vi.stubGlobal("Worker", function Worker() { const w = fakeWorker(); workers.push(w); return w; });
+    vi.stubGlobal("document", { baseURI: "http://localhost/", hidden: false, addEventListener() {}, removeEventListener() {} });
+    try {
+      const done = startImport(FILE, { paths: PATHS });
+      workers[0].send({ type: "report", report });
+      await done;
+      const c = card();
+      const html = c.html();
+      expect(html).toContain('data-books="change"');
+      c.press("change");
+      expect(workers).toHaveLength(2);
+      const start = (workers[1].postMessage as ReturnType<typeof vi.fn>).mock.calls
+        .map(([m]) => m as Record<string, unknown>).find((m) => m.type === "start");
+      expect(start).toBeDefined();
+      workers[1].send({ type: "report", report: { kind: "unknown", pages: 2 } });
+      await tick();
+      await tick();
+      c.close();
+      return { html, start: start! };
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }
+
+  it("offers Change book, Replace and Just reset on a refused report, and Change book reads the same PDF as another book", async () => {
+    const { html, start } = await changeAfter({ kind: "refused", book: "codex", edition: "tablet" });
+    expect(html).toContain('data-books="replace"');
+    expect(html).toContain('data-books="reset"');
+    expect(start).toMatchObject({ type: "start", change: true, file: FILE });
+    expect(start).not.toHaveProperty("target");
+  });
+
+  it("offers only Change book on a short report, and it reads the same PDF as another book", async () => {
+    const { html, start } = await changeAfter({ kind: "short", book: "codex", pages: 2, needed: 3 });
+    expect(html).not.toContain('data-books="replace"');
+    expect(html).not.toContain('data-books="reset"');
+    expect(start).toMatchObject({ type: "start", change: true, file: FILE });
+    expect(start).not.toHaveProperty("target");
   });
 
   it("refuses a write that began before a per-book reset", async () => {

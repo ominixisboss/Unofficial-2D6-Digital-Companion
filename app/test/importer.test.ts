@@ -488,6 +488,46 @@ describe("runImport", () => {
     expect(r).toMatchObject({ kind: "done", rows: 4, verified: 2, unverified: 2 });
   });
 
+  it("records the book and edition in the resume point", async () => {
+    const ac = new AbortController();
+    await expect(runImport(FILE, deps(fakes(), ac.signal, (p) => { if (p.phase === "pages" && p.done === 1) ac.abort(); }))).rejects.toBeInstanceOf(ImportCancelled);
+    expect(await store.getProgress("codex")).toEqual({ page: 1, book: "codex", edition: "tablet", fp: FP });
+  });
+
+  it.each([
+    ["another edition", { page: 1, fp: FP, book: "codex", edition: "backers" }],
+    ["another book", { page: 1, fp: FP, book: "realm", edition: "tablet" }],
+    ["an old point without a book or edition", { page: 1, fp: FP }],
+  ])("does not resume from a resume point for %s", async (_name, progress) => {
+    await store.putProgress("codex", progress);
+    const f = fakes();
+    let plan: ImportPlan | undefined;
+    const r = await runImport(FILE, { ...deps(f), confirm: async (p) => { plan = p; } });
+    expect(plan).toMatchObject({ book: "codex", edition: "tablet", read: 2 });
+    expect(f.reads.length).toBeGreaterThan(0);
+    expect(r).toMatchObject({ kind: "done", rows: 4, verified: 2, unverified: 2 });
+  });
+
+  it("asks which book a page-count match is when started with Change book", async () => {
+    const f = fakes();
+    const m = {
+      ...MANIFEST,
+      books: [...MANIFEST.books, { slug: "companions", name: "Animal Companions", free: false, editions: [{ id: "v1", fp: "2".repeat(64), pages: 44 }] }],
+      sections: [...MANIFEST.sections, { id: "companions/p1-1", book: "companions", level: 2, chapter: null, pages: [1], blocks: [] }],
+    } as typeof MANIFEST;
+    let asked: { pages: number } | undefined;
+    let plan: ImportPlan | undefined;
+    const r = await runImport(new Blob([bytes("a different copy of the codex ", 3000)]), {
+      ...deps(f), manifest: m, change: true,
+      choose: async (info) => { asked = info; return { book: "companions", edition: "v1" }; },
+      confirm: async (p) => { plan = p; },
+    });
+    expect(asked).toEqual({ pages: 2 });
+    expect(plan).toMatchObject({ book: "companions", edition: "v1", by: "choice", read: 1 });
+    expect(r).toMatchObject({ kind: "done", book: "companions", edition: "v1", by: "choice" });
+    expect((await store.getBooks()).map((x) => [x.slug, x.edition])).toEqual([["companions", "v1"]]);
+  });
+
   it("lock cancels running import", async () => {
     const f = fakes();
     let locked: Promise<void> | undefined;

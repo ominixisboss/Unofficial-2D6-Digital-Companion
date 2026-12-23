@@ -1,6 +1,6 @@
 // The import Web Worker (a Vite module worker): runs runImport off the main thread with the vendored,
 // same-origin pdf.js and Tesseract files. Protocol:
-//   in:  { type: "start", file, manifest, paths, target? }  |  { type: "pick", book, edition }  |  { type: "unpick" }  |
+//   in:  { type: "start", file, manifest, paths, target?, change? }  |  { type: "pick", book, edition }  |  { type: "unpick" }  |
 //        { type: "go", ocr }  |  { type: "change" }  |  { type: "cancel" }
 //   out: { type: "progress", phase, done, total }  |  { type: "alive" }  |  { type: "choose", pages }  |
 //        { type: "plan", plan }  |  { type: "report", report }  |  { type: "error", cancelled, name, kind? }
@@ -24,7 +24,7 @@ export interface ImportPaths {
 }
 
 export type ToWorker =
-  | { type: "start"; file: Blob; manifest: Manifest; paths: ImportPaths; game?: string; target?: ImportTarget }
+  | { type: "start"; file: Blob; manifest: Manifest; paths: ImportPaths; game?: string; target?: ImportTarget; change?: boolean }
   | { type: "pick"; book: string; edition: string }                // answer to "choose": read it as this book
   | { type: "unpick" }                                             // decline "choose": nothing is read
   | { type: "go"; ocr: boolean }                                  // the user confirmed the plan: start reading
@@ -80,6 +80,7 @@ ctx.onmessage = async (e) => {
       store,
       signal: ac.signal,
       target: m.target,
+      change: m.change === true,
       onProgress: (p) => ctx.postMessage({ type: "progress", ...p }),
       onAlive: () => ctx.postMessage({ type: "alive" }),
       confirm: (plan) => new Promise<ImportChoice>((resolve, reject) => {

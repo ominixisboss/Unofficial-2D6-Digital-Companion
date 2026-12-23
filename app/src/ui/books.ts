@@ -59,6 +59,8 @@ let editions = new Map<string, { ed: string; byHash: boolean }>();
 let partial = new Set<string>();
 /** The refused non-fingerprint copy, the book it would replace and that edition, until the user decides. */
 let refused: { file: Blob; book: string; edition: string } | null = null;
+/** The PDF behind a short report, kept so Change book can ask for another book for it. */
+let shortFile: Blob | null = null;
 /** The plan of the run waiting for its Start reading, if one is. */
 let planned: ImportPlan | null = null;
 /** The page count of a PDF waiting for the user to choose its book, if one is. */
@@ -98,7 +100,9 @@ export async function refreshBookState(): Promise<void> {
     const next = new Set<string>();
     for (const b of manifest().books) {
       if (b.free || editions.has(b.slug)) continue;
-      if (((await getProgress(b.slug))?.page ?? 0) > 0) next.add(b.slug);
+      const p = await getProgress(b.slug);
+      // Only a resume point that this book and edition would use counts as "partly read".
+      if (p && p.page > 0 && p.book === b.slug && b.editions.some((e) => e.id === p.edition)) next.add(b.slug);
     }
     partial = next;
   } catch {
@@ -138,9 +142,9 @@ function reportHtml(r: ImportReport): Raw {
   if (r.kind === "unknown")
     return html`That PDF${r.pages ? html` (${n(r.pages)} pages)` : ""} wasn't matched to a book and no book was chosen, so nothing was read from it.`;
   if (r.kind === "short")
-    return html`That PDF has ${n(r.pages)} pages, but <em>${nameOf(r.book)}</em>'s tables need ${n(r.needed)}. Nothing was read from it.`;
+    return html`That PDF has ${n(r.pages)} pages, but <em>${nameOf(r.book)}</em>'s tables need ${n(r.needed)}. Nothing was read from it. Press <strong>Change book</strong> to pick another book for this PDF.`;
   if (r.kind === "refused")
-    return html`Nothing was read: <em>${nameOf(r.book)}</em> is already unlocked from a recognised edition, and <strong class="warn">this copy would replace its verified rows with unchecked ones.</strong> Replace just that book below to use this copy instead.`;
+    return html`Nothing was read: <em>${nameOf(r.book)}</em> is already unlocked from a recognised edition, and <strong class="warn">this copy would replace its verified rows with unchecked ones.</strong> Replace just that book below to use this copy instead, or press <strong>Change book</strong> to pick another book for this PDF.`;
   if (r.kind === "too-large")
     return html`That file is too big to read here (${n(Math.round(r.bytes / 1_000_000))} MB; the limit is ${n(Math.round(r.max / 1_000_000))} MB). Nothing was read from it.`;
   if (r.kind === "too-many-pages")
@@ -207,10 +211,11 @@ export const STALL_MS = 120_000;
 export const STALLED = "The import stopped responding.";
 
 /** Starts an import of `file` in the module Worker. Resolves when the run has ended and its report is set. */
-export function startImport(file: Blob, o: { worker?: () => WorkerLike; paths?: ImportPaths; stallMs?: number; target?: ImportTarget } = {}): Promise<void> {
+export function startImport(file: Blob, o: { worker?: () => WorkerLike; paths?: ImportPaths; stallMs?: number; target?: ImportTarget; change?: boolean } = {}): Promise<void> {
   if (job) return job.settled;
   if (!manifest().books.some((b) => !b.free && bookInfo(b.slug).unlocked)) void persist(); // the first unlock
   hint = null;
+  shortFile = null;
   refused = null;
   planned = null;
   picking = null;
@@ -283,6 +288,7 @@ export function startImport(file: Blob, o: { worker?: () => WorkerLike; paths?: 
     } else if (m.type === "report") {
       quiet();                                                     // the Worker is done; the rest is ours
       refused = m.report.kind === "refused" ? { file, book: m.report.book, edition: m.report.edition } : null;
+      shortFile = m.report.kind === "short" ? file : null;
       j.finishing = finish(m.report, j).then(
         () => end(reportHtml(m.report)),
         (err) => end(err instanceof StoreError && err.kind === "quota" ? "This device is out of storage space for the book." : "The book could not be saved on this device."),
@@ -298,6 +304,7 @@ export function startImport(file: Blob, o: { worker?: () => WorkerLike; paths?: 
   worker.postMessage({
     type: "start", file, manifest: manifest(), paths: o.paths ?? pagePaths(), game: gameId(),
     ...(o.target ? { target: o.target } : {}),
+    ...(o.change ? { change: true } : {}),
   });
   redraw();
   return settled;
@@ -375,6 +382,7 @@ export async function lockBooks(ask: (q: string) => boolean = (q) => confirm(q))
     leftAsIs = [];
     claudeNote = "";
     refused = null;
+    shortFile = null;
     planned = null;
     picking = null;
     redraw();
@@ -606,7 +614,7 @@ export function renderBooks(host: HTMLElement): () => void {
     // the Codex is two entries: "Codex Free" (built in, shown until the full book is unlocked) and "Codex Full"
     const freeRows = books.filter((b) => hasFreeEdition(b.slug) && !bookInfo(b.slug).unlocked).map((b) => html`<li data-book="${b.slug}-free"><strong>Codex Free</strong> <span class="muted">Free · included</span></li>`);
     setHTML(host, html`${supportNoteBody()}<ul class="book-status">${freeRows}${books.map((b) =>
-        html`<li data-book="${b.slug}"${asked?.slug === b.slug ? html` class="is-asked"` : ""}><strong>${bookName(b.slug)}</strong> <span class="muted">${statusHtml(b.slug)}${toolsOfBook(b.slug).length ? ` · adds ${toolsOfBook(b.slug).join(", ")}` : ""}</span></li>`)}</ul>${(asked ? html`<p class="books-hint">🔒 Open your <em>${bookName(asked.slug)}</em> PDF to unlock</p>` : "")}<input type="file" accept=".pdf,application/pdf" data-books="file" hidden><div class="step-actions">${button("Unlock a book…", { icon: "key-round", variant: "primary", attrs: html`data-books="pick"${job || !canStore ? " disabled" : ""}` })}${button("Lock / forget my books", { icon: "trash", variant: "danger", attrs: html`data-books="lock"` })}${devUnlockButton(canStore)}</div>${(picking !== null ? pickHtml() : planned ? planHtml(planned) : "")}${(job && !planned && picking === null ? html`<div class="books-progress" role="status">${progressHtml(job.progress)}${button("Cancel", { icon: "x", variant: "ghost", size: "sm", attrs: html`data-books="cancel"` })}</div>` : "")}${(report ? html`<p class="books-report" role="status">${report}</p>` : "")}${(refused ? html`<div class="step-actions">${button(`Replace ${bookName(refused.book)} with this copy`, { icon: "trash", variant: "danger", attrs: html`data-books="replace"` })}${button(`Just reset ${bookName(refused.book)}`, { icon: "x", variant: "ghost", attrs: html`data-books="reset"` })}</div>` : "")}${(canStore ? "" : html`<p class="muted set-note">Saved books can't be read in this browser mode, so nothing can be unlocked here.</p>`)}${claudeHtml()}<p class="muted set-note">Your PDF is read on this device only: it is never uploaded. Once a book is unlocked the app keeps what it needs, so the PDF isn't needed again.</p>`);
+        html`<li data-book="${b.slug}"${asked?.slug === b.slug ? html` class="is-asked"` : ""}><strong>${bookName(b.slug)}</strong> <span class="muted">${statusHtml(b.slug)}${toolsOfBook(b.slug).length ? ` · adds ${toolsOfBook(b.slug).join(", ")}` : ""}</span></li>`)}</ul>${(asked ? html`<p class="books-hint">🔒 Open your <em>${bookName(asked.slug)}</em> PDF to unlock</p>` : "")}<input type="file" accept=".pdf,application/pdf" data-books="file" hidden><div class="step-actions">${button("Unlock a book…", { icon: "key-round", variant: "primary", attrs: html`data-books="pick"${job || !canStore ? " disabled" : ""}` })}${button("Lock / forget my books", { icon: "trash", variant: "danger", attrs: html`data-books="lock"` })}${devUnlockButton(canStore)}</div>${(picking !== null ? pickHtml() : planned ? planHtml(planned) : "")}${(job && !planned && picking === null ? html`<div class="books-progress" role="status">${progressHtml(job.progress)}${button("Cancel", { icon: "x", variant: "ghost", size: "sm", attrs: html`data-books="cancel"` })}</div>` : "")}${(report ? html`<p class="books-report" role="status">${report}</p>` : "")}${(refused || shortFile ? html`<div class="step-actions">${refused ? html`${button(`Replace ${bookName(refused.book)} with this copy`, { icon: "trash", variant: "danger", attrs: html`data-books="replace"` })}${button(`Just reset ${bookName(refused.book)}`, { icon: "x", variant: "ghost", attrs: html`data-books="reset"` })}` : ""}${button("Change book", { icon: "book-open", variant: "ghost", attrs: html`data-books="change"` })}</div>` : "")}${(canStore ? "" : html`<p class="muted set-note">Saved books can't be read in this browser mode, so nothing can be unlocked here.</p>`)}${claudeHtml()}<p class="muted set-note">Your PDF is read on this device only: it is never uploaded. Once a book is unlocked the app keeps what it needs, so the PDF isn't needed again.</p>`);
   };
   const onClick = (e: Event) => {
     const c = (e.target as HTMLElement).closest<HTMLElement>("[data-claude]");
@@ -625,7 +633,10 @@ export function renderBooks(host: HTMLElement): () => void {
     else if (act === "unpick") job?.unpick();
     else if (act === "cancel") cancel();
     else if (act === "go") { planned = null; redraw(); job?.go(planOcr); }
-    else if (act === "change") { planned = null; redraw(); job?.change(); }
+    else if (act === "change") {
+      if (job) { planned = null; redraw(); job.change(); }
+      else { const f = refused?.file ?? shortFile; if (f) void startImport(f, { change: true }); }
+    }
     else if (act === "lock") void lockBooks();
     else if (act === "replace") {
       const target = refused ? { book: refused.book, edition: refused.edition } : undefined;

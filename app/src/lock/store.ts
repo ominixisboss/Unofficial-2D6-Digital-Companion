@@ -15,8 +15,8 @@ export class StoreError extends Error {
 
 export interface BookRecord { slug: string; edition: string; fp: string; key: Uint8Array; date: number }
 export interface StoredSection { section: Section; unverified: string[] }
-/** Resume point: every section whose pages all lie at or before `page` is stored; `fp` names the file. */
-export interface Progress { page: number; fp?: string }
+/** Resume point: every section whose pages all lie at or before `page` is stored; `book`, `edition` and `fp` name what it was read as. */
+export interface Progress { page: number; book?: string; edition?: string; fp?: string }
 
 /** One IndexedDB per game, so a Lock in one never touches the other's books: "2d6" (Dungeon) and "2d6v" (Void). */
 let DB = "2d6";

@@ -116,6 +116,8 @@ export interface ImportDeps {
   choose?(info: { pages: number }): Promise<ImportTarget | undefined>;
   /** A book/edition already chosen for this file (Replace after a refused copy): used before page-count matching or choosing. */
   target?: ImportTarget;
+  /** The report's "Change book": ask which book to read this PDF as, ignoring the page-count match. */
+  change?: boolean;
 }
 
 /** The run stopped: cancelled, or the books were locked (forgotten) while it ran. */
@@ -212,7 +214,7 @@ const guessable = (pl: { s: SkelSection }, f: Field): boolean => {
  * Each page is rendered once at PAGE_SCALE for its saved image, and once at RENDER_SCALE when it has OCR or
  * dice fields (or text fields, when the plan chose the OCR fallback). A section is stored as soon as all its
  * pages are done; progress is saved after each page,
- * so a later run of the same file resumes after the last finished page. Throws ImportCancelled when the
+ * so a later run of the same book, edition and file resumes after the last finished page. Throws ImportCancelled when the
  * signal aborts or the store is forgotten (Lock) during the run.
  */
 export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportReport> {
@@ -263,7 +265,7 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
     return b && e ? { book: b, edition: e } : undefined;
   };
   let target = deps.target;
-  let change = false;                                           // the plan's "Change book": ignore the match and ask
+  let change = deps.change === true;                            // the plan's or report's "Change book": ignore the match and ask
   let slug = "", ed = "";
   let edition!: Edition;
   let by: ImportMatch = "choice";
@@ -316,7 +318,8 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
       const needed = Math.max(0, ...plans.map((p) => p.last));
       if (doc.pages < needed) return { kind: "short", book: slug, pages: doc.pages, needed };
       const prog = await store.getProgress(slug);
-      resumeAt = prog && prog.fp === fp ? prog.page : 0;        // pages up to here: sections stored, images saved
+      // Resume after the last finished page only when the point is for this same file, book and edition.
+      resumeAt = prog && prog.fp === fp && prog.book === slug && prog.edition === ed ? prog.page : 0;
       pending = plans.filter((p) => p.last === 0 || p.last > resumeAt); // a page-less one is (re)stored every run
       results = new Map(pending.map((p) => [p.s.id, new Map()]));
       // Every page has a number ≥ 1 (the manifest's schema) and is ≤ doc.pages (the `needed` guard above).
@@ -375,7 +378,7 @@ export async function runImport(file: Blob, deps: ImportDeps): Promise<ImportRep
       }
       if (fresh) {
         check();
-        await store.putProgress(slug, { page: p, fp });
+        await store.putProgress(slug, { page: p, book: slug, edition: ed, fp });
       }
       deps.onProgress({ phase: "pages", done: k + 1, total: pages.length });
     }
