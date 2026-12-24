@@ -352,6 +352,33 @@ describe("Books: finishing an import on the main thread", () => {
     c.close();
   });
 
+  it("guides the picker by page count: marks a matching edition and one that needs more pages than the PDF", async () => {
+    const guided = {
+      ...MANIFEST,
+      books: [
+        { slug: "core", name: "Core Rules", free: true, editions: [] },
+        { slug: "codex", name: "Tables Codex", free: false, editions: [{ id: "tablet", fp: "b".repeat(64), pages: 2 }], freeFp: ["d".repeat(64)] },
+        { slug: "realm", name: "Realm", free: false, editions: [{ id: "v1", fp: "e".repeat(64), pages: 266 }] },
+      ],
+      sections: [
+        ...MANIFEST.sections,
+        { id: "realm/p1-1", book: "realm", level: 2, chapter: null, pages: [1, 2, 3], blocks: [] },
+      ],
+    };
+    await initContent(async (p: string) => structuredClone(p.endsWith("manifest.json") ? guided
+      : { books: [{ slug: "core", title: "Core Rules", missing_pages: [], page_images: [], free: true }], sections: [] }));
+    const w = fakeWorker();
+    const done = startImport(FILE, { worker: () => w, paths: PATHS });
+    w.send({ type: "choose", pages: 2 });
+    const c = card();
+    expect(c.html()).toContain("Compare page counts: an edition with the same page count as the PDF is the most likely.");
+    expect(c.html()).toContain("Codex Full — tablet edition (2 pages) · same page count as this PDF");
+    expect(c.html()).toContain("Realm — v1 edition (266 pages) · needs more pages than this PDF");
+    w.send({ type: "report", report: { kind: "unknown", pages: 2 } });
+    await done;
+    c.close();
+  });
+
   it("shows a chosen copy as not hash-verified in the status and Claude panel", async () => {
     const copy = new Blob([new TextEncoder().encode("a chosen codex copy ".repeat(3000))]);
     const f = fakes();

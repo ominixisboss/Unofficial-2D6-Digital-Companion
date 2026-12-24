@@ -5,7 +5,7 @@ import { LockedDuringImport, addUnlocked, bookInfo, bookName, forgetBook, hasFre
 import type { ImportPlan, ImportProgress, ImportReport, ImportTarget } from "../lock/importer";
 import { remapLegacy } from "../lock/legacy";
 import type { FromWorker, ImportPaths, ToWorker } from "../lock/import.worker";
-import { rowCounts } from "../lock/rebuild";
+import { rowCounts, sectionPages } from "../lock/rebuild";
 import { StoreError, getBooks, getProgress, getSections, persist } from "../lock/store";
 import { applyPack, makeTodo, validatePack, type PackItem, type TodoScope } from "../lock/todo";
 import { ValidationError } from "../lock/validate";
@@ -434,12 +434,23 @@ function planHtml(p: ImportPlan): Raw {
   return html`<div class="books-plan" role="status"><p><strong>Read <em>${nameOf(p.book)}</em> (${p.edition} edition)?</strong></p><p class="muted">${n(p.read)} of ${n(p.pages)} pages \u00b7 ${match} \u00b7 ${time} \u00b7 ${space} on this device.</p><p class="muted"><label><input type="checkbox" data-books="ocr"${planOcr ? " checked" : ""}> Also OCR cells with no text layer (much slower; needed for a scanned copy)</label></p><div class="step-actions">${button("Start reading", { icon: "key-round", variant: "primary", attrs: html`data-books="go"` })}${change}${button("Cancel", { icon: "x", variant: "ghost", attrs: html`data-books="cancel"` })}</div></div>`;
 }
 
+/** The pages a book's tables need at most: the last page any of its sections needs (the importer's short-file limit). */
+function neededPages(slug: string): number {
+  return manifest().sections.filter((s) => s.book === slug).reduce((max, s) => Math.max(max, ...sectionPages(s)), 0);
+}
+
 /** The chooser offered when the PDF matched no single known edition: the user picks the book (its rows are saved unverified). */
 function pickHtml(): Raw | "" {
   if (picking === null) return "";
-  const options = manifest().books.filter((b) => !b.free).flatMap((b) => b.editions.map((e) =>
-    html`<li>${button(`${nameOf(b.slug)} — ${e.id} edition (${n(e.pages)} pages)`, { icon: "key-round", variant: "ghost", size: "sm", attrs: html`data-books="choose" data-book="${b.slug}" data-edition="${e.id}"` })}</li>`));
-  return html`<div class="books-plan" role="status"><p><strong>Pick the book for this PDF?</strong></p><p class="muted">It has ${n(picking)} pages. Pick the book and edition to read it as. Its rows will be saved unverified: compare them with the page images.</p><ul class="books-choose">${options}</ul><div class="step-actions">${button("Cancel", { icon: "x", variant: "ghost", attrs: html`data-books="unpick"` })}</div></div>`;
+  const pages = picking;
+  const options = manifest().books.filter((b) => !b.free).flatMap((b) => {
+    const need = neededPages(b.slug);
+    return b.editions.map((e) => {
+      const fit = need > pages ? " · needs more pages than this PDF" : e.pages === pages ? " · same page count as this PDF" : "";
+      return html`<li>${button(`${nameOf(b.slug)} — ${e.id} edition (${n(e.pages)} pages)${fit}`, { icon: "key-round", variant: "ghost", size: "sm", attrs: html`data-books="choose" data-book="${b.slug}" data-edition="${e.id}"` })}</li>`;
+    });
+  });
+  return html`<div class="books-plan" role="status"><p><strong>Pick the book for this PDF?</strong></p><p class="muted">It has ${n(pages)} pages. Pick the book and edition to read it as. Its rows will be saved unverified: compare them with the page images.</p><p class="muted">Compare page counts: an edition with the same page count as the PDF is the most likely. One with fewer pages also works; one marked <em>needs more pages than this PDF</em> will be refused as too short.</p><ul class="books-choose">${options}</ul><div class="step-actions">${button("Cancel", { icon: "x", variant: "ghost", attrs: html`data-books="unpick"` })}</div></div>`;
 }
 
 function progressHtml(p: ImportProgress | null): Raw {
