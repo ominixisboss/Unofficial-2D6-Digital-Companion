@@ -15,8 +15,8 @@ export class StoreError extends Error {
 
 export interface BookRecord { slug: string; edition: string; fp: string; key: Uint8Array; date: number }
 export interface StoredSection { section: Section; unverified: string[] }
-/** Resume point: every section whose pages all lie at or before `page` is stored; `fp` names the file. */
-export interface Progress { page: number; fp?: string }
+/** Resume point: every section whose pages all lie at or before `page` is stored; `book`, `edition` and `fp` name what it was read as. */
+export interface Progress { page: number; book?: string; edition?: string; fp?: string }
 
 /** One IndexedDB per game, so a Lock in one never touches the other's books: "2d6" (Dungeon) and "2d6v" (Void). */
 let DB = "2d6";
@@ -126,6 +126,20 @@ export const putProgress = (slug: string, p: Progress): Promise<void> =>
   runVoid([PROGRESS], "readwrite", (tx) => tx.objectStore(PROGRESS).put(p, slug));
 export const getProgress = (slug: string): Promise<Progress | undefined> =>
   run<Progress | undefined>([PROGRESS], "readonly", (tx) => tx.objectStore(PROGRESS).get(slug));
+
+/**
+ * Delete one book: its record, resume point, page images and sections. Keys are the slug, `slug/page` and a
+ * section id (`slug/...`), so no other book's content is touched.
+ */
+export const forgetBook = (slug: string): Promise<void> => {
+  const at = IDBKeyRange.bound(`${slug}/`, `${slug}/\uffff`);
+  return runVoid(ALL, "readwrite", (tx) => {
+    tx.objectStore(BOOKS).delete(slug);
+    tx.objectStore(PROGRESS).delete(slug);
+    tx.objectStore(PAGES).delete(at);
+    return tx.objectStore(CONTENT).delete(at);
+  });
+};
 
 let epoch = 0;
 /**
